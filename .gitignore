@@ -1,0 +1,40 @@
+# Generated projects, dependencies and build products
+/.build/
+/build/
+/Vendor/
+/*.xcodeproj/
+/*.xcworkspace/
+/.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.app/
+*.dmg
+*.dSYM/
+
+# Local handoff, captures, diagnostics and model weights
+/HANDOFF.md
+*.log
+*.ips
+*.gguf
+*.onnx
+*.safetensors
+*.mlmodelc/
+*.mlpackage/
+/OCRModels/
+/LLMModels/
+/Cache/
+/Logs/
+
+# Credentials and machine-specific files
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.mobileprovision
+*.provisionprofile
+.DS_Store
+__pycache__/
+*.pyc

@@ -1,0 +1,182 @@
+name: GerbeeTranslate
+options:
+  bundleIdPrefix: com.gerbee
+  deploymentTarget:
+    macOS: "15.0"
+  createIntermediateGroups: true
+  developmentLanguage: zh-Hans
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MACOSX_DEPLOYMENT_TARGET: "15.0"
+    ARCHS: arm64
+    ONLY_ACTIVE_ARCH: NO
+    ENABLE_HARDENED_RUNTIME: YES
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGN_STYLE: Manual
+    DEVELOPMENT_TEAM: ""
+    SWIFT_STRICT_CONCURRENCY: minimal
+    CLANG_CXX_LANGUAGE_STANDARD: "c++17"
+    CLANG_ENABLE_OBJC_ARC: YES
+    GCC_OPTIMIZATION_LEVEL: s
+    DEAD_CODE_STRIPPING: YES
+    # Ad-hoc 签名无需 entitlements 中的受限权限；屏幕录制与辅助功能走 TCC 运行时授权
+    CODE_SIGN_ENTITLEMENTS: ""
+
+targets:
+  # ───────────────────────── 主程序 ─────────────────────────
+  GerbeeTranslate:
+    type: application
+    platform: macOS
+    sources:
+      - path: GerbeeTranslate
+        excludes:
+          - "Resources/Info.plist"
+      - path: GerbeeTranslate/Resources/Assets.xcassets
+        buildPhase: resources
+    info:
+      path: GerbeeTranslate/Resources/Info.plist
+      properties:
+        CFBundleName: GerbeeTranslate
+        CFBundleDisplayName: GerbeeTranslate
+        CFBundleIdentifier: com.gerbee.GerbeeTranslate
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
+        CFBundlePackageType: APPL
+        CFBundleExecutable: GerbeeTranslate
+        CFBundleIconFile: AppIcon
+        CFBundleIconName: AppIcon
+        LSMinimumSystemVersion: "15.0"
+        LSApplicationCategoryType: public.app-category.productivity
+        NSHighResolutionCapable: true
+        NSSupportsAutomaticGraphicsSwitching: true
+        NSScreenCaptureUsageDescription: GerbeeTranslate 需要屏幕录制权限来截取你框选的区域并进行本地 OCR 识别。截图只在你的 Mac 本地处理。
+        NSAppleEventsUsageDescription: GerbeeTranslate 需要辅助功能权限来注册全局快捷键并读取当前窗口标题。
+        NSHumanReadableCopyright: "Copyright © 2026 Gerbee. All rights reserved."
+        # 固定权限声明：仅屏幕录制 + 辅助功能，不申请通讯录/定位/相机等
+        NSPrincipalClass: NSApplication
+        NSSupportsSuddenTermination: false
+        LSUIElement: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.gerbee.GerbeeTranslate
+        PRODUCT_NAME: GerbeeTranslate
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/../Frameworks"
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/Vendor/ort-lib/include"
+        LIBRARY_SEARCH_PATHS:
+          - "$(SRCROOT)/Vendor/ort-lib/lib"
+    dependencies:
+      - package: KeyboardShortcuts
+    postCompileScripts: []
+    postBuildScripts:
+      - name: "Embed Helper Runtimes"
+        script: |
+          set -e
+          APP="$TARGET_BUILD_DIR/$FULL_PRODUCT_NAME"
+          [ -d "$APP" ] || { echo "error: app not built"; exit 1; }
+          mkdir -p "$APP/Contents/Helpers" "$APP/Contents/Frameworks"
+          for h in OCRHelper LLMHelper; do
+            src="$SRCROOT/build/helpers/$h"
+            if [ ! -f "$src" ]; then
+              echo "error: $src missing — run Scripts/build_helpers.sh first"; exit 1
+            fi
+            cp -f "$src" "$APP/Contents/Helpers/$h"
+            chmod +x "$APP/Contents/Helpers/$h"
+          done
+          echo "note: Helpers embedded"
+
+  # ───────────────────────── OCR Helper ─────────────────────────
+  OCRHelper:
+    type: tool
+    platform: macOS
+    sources:
+      - path: Helpers/OCRHelper
+        excludes: ["Info.plist"]
+    info:
+      path: Helpers/OCRHelper/Info.plist
+      properties:
+        CFBundleIdentifier: com.gerbee.GerbeeTranslate.OCRHelper
+        CFBundleName: OCRHelper
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
+        LSMinimumSystemVersion: "15.0"
+        LSUIElement: true
+    settings:
+      base:
+        PRODUCT_NAME: OCRHelper
+        PRODUCT_BUNDLE_IDENTIFIER: com.gerbee.GerbeeTranslate.OCRHelper
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/Vendor/ort-lib/include"
+        LIBRARY_SEARCH_PATHS:
+          - "$(SRCROOT)/Vendor/ort-lib/lib"
+        OTHER_LDFLAGS:
+          - "-lonnxruntime"
+          - "-framework"
+          - "Accelerate"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@loader_path/../Frameworks"
+          - "@executable_path/../Frameworks"
+
+  # ───────────────────────── LLM Helper ─────────────────────────
+  LLMHelper:
+    type: tool
+    platform: macOS
+    sources:
+      - path: Helpers/LLMHelper
+        excludes: ["Info.plist"]
+    info:
+      path: Helpers/LLMHelper/Info.plist
+      properties:
+        CFBundleIdentifier: com.gerbee.GerbeeTranslate.LLMHelper
+        CFBundleName: LLMHelper
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
+        LSMinimumSystemVersion: "15.0"
+        LSUIElement: true
+    settings:
+      base:
+        PRODUCT_NAME: LLMHelper
+        PRODUCT_BUNDLE_IDENTIFIER: com.gerbee.GerbeeTranslate.LLMHelper
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/Vendor/llama-lib/include"
+          - "$(SRCROOT)/Vendor/llama-lib/include/ggml"
+        LIBRARY_SEARCH_PATHS:
+          - "$(SRCROOT)/Vendor/llama-lib/lib"
+        OTHER_LDFLAGS:
+          - "-lllama"
+          - "-lggml"
+          - "-lggml-base"
+          - "-lggml-cpu"
+          - "-lggml-blas"
+          - "-lggml-metal"
+          - "-lggml-rpc"
+          - "-lllama-common"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@loader_path/../Frameworks"
+          - "@executable_path/../Frameworks"
+
+packages:
+  KeyboardShortcuts:
+    url: https://github.com/sindresorhus/KeyboardShortcuts
+    exactVersion: 2.4.0
+
+schemes:
+  GerbeeTranslate:
+    build:
+      targets:
+        GerbeeTranslate: all
+        OCRHelper: all
+        LLMHelper: all
+    run:
+      config: Release
+    archive:
+      config: Release

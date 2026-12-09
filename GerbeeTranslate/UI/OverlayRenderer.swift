@@ -1,0 +1,549 @@
+import AppKit
+import CoreGraphics
+import Vision
+import Accelerate
+
+/// 背景修补与译文排版。
+/// 目标：让译文「长在」原文位置上——先用原文区域附近的背景色抹掉原文字，再按原位置绘制译文。
+enum OverlayRenderer {
+
+    // MARK: - 背景修补
+
+    // Requires `import Accelerate` in OverlayRenderer.swift.
+    // Pixels use explicit sRGB RGBA8; OCR rectangles and memory rows are top-down.
+    // Sample only the immutable source, never the progressively repaired output.
+    static func inpaint(image: CGImage, regions: [CGRect]) -> CGImage? {
+        let started = ContinuousClock.now
+        let w = image.width, h = image.height
+        guard w > 0, h > 0,
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: w, height: h,
+                                      bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                      bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue |
+                                        CGImageAlphaInfo.premultipliedLast.rawValue),
+              let memory = context.data else { return nil }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let rowBytes = context.bytesPerRow
+        let output = memory.assumingMemoryBound(to: UInt8.self)
+        let source = Data(bytes: output, count: rowBytes * h)
+        let bounds = CGRect(x: 0, y: 0, width: w, height: h)
+        let boxes = regions.compactMap { rect -> CGRect? in
+            guard rect.minX.isFinite, rect.minY.isFinite,
+                  rect.width.isFinite, rect.height.isFinite,
+                  rect.width > 0, rect.height > 0 else { return nil }
+            let clipped = rect.insetBy(dx: -2, dy: -2).integral.intersection(bounds)
+            return clipped.isNull || clipped.isEmpty ? nil : clipped
+        }
+        // One byte per image pixel makes exclusion independent of the number of OCR lines.
+        var excluded = [UInt8](repeating: 0, count: w * h)
+        for box in boxes {
+            let x0 = Int(box.minX), x1 = Int(box.maxX)
+            for y in Int(box.minY)..<Int(box.maxY) {
+                for x in x0..<x1 { excluded[y * w + x] = 1 }
+            }
+        }
+        var flatCount = 0, gradientCount = 0, complexCount = 0, filledPixels = 0
+        let succeeded = source.withUnsafeBytes { bytes -> Bool in
+            let original = bytes.bindMemory(to: UInt8.self)
+            for box in boxes {
+                let x0 = Int(box.minX), y0 = Int(box.minY)
+                let rw = Int(box.width), rh = Int(box.height)
+                let x1 = x0 + rw, y1 = y0 + rh
+                let invalid = InpaintColor(repeating: -1)
+                var top = [InpaintColor](repeating: invalid, count: rw)
+                var bottom = top
+                var left = [InpaintColor](repeating: invalid, count: rh)
+                var right = left
+                var sum = InpaintColor.zero
+                var squareSum = InpaintColor.zero
+                var sampleCount = 0
+                // Bounded outward search cannot accidentally clamp onto text at image edges.
+                // Edge profiles are O(perimeter); no sampling occurs in the area pixel loop.
+                for x in 0..<rw {
+                    top[x] = inpaintEdgeSample(original, excluded, w, h, rowBytes,
+                                               x0 + x, y0 - 1, 0, -1)
+                    bottom[x] = inpaintEdgeSample(original, excluded, w, h, rowBytes,
+                                                  x0 + x, y1, 0, 1)
+                    if top[x].w >= 0 {
+                        sum += top[x]; squareSum += top[x] * top[x]; sampleCount += 1
+                    }
+                    if bottom[x].w >= 0 {
+                        sum += bottom[x]; squareSum += bottom[x] * bottom[x]; sampleCount += 1
+                    }
+                }
+                for y in 0..<rh {
+                    left[y] = inpaintEdgeSample(original, excluded, w, h, rowBytes,
+                                                x0 - 1, y0 + y, -1, 0)
+                    right[y] = inpaintEdgeSample(original, excluded, w, h, rowBytes,
+                                                 x1, y0 + y, 1, 0)
+                    if left[y].w >= 0 {
+                        sum += left[y]; squareSum += left[y] * left[y]; sampleCount += 1
+                    }
+                    if right[y].w >= 0 {
+                        sum += right[y]; squareSum += right[y] * right[y]; sampleCount += 1
+                    }
+                }
+                guard sampleCount > 0 else {
+                    AppPaths.log("inpaint failed: no unmasked edge samples rect=\(box)")
+                    return false
+                }
+                let mean = sum / Float(sampleCount)
+                let variance = squareSum / Float(sampleCount) - mean * mean
+                let rgbVariance = max(0, (variance.x + variance.y + variance.z) / 3)
+                filledPixels += rw * rh
+                if rgbVariance < 36 {
+                    flatCount += 1
+                    let color = inpaintPacked(mean)
+                    for y in y0..<y1 {
+                        let row = y * rowBytes
+                        for x in x0..<x1 { inpaintStore(output, row + x * 4, color) }
+                    }
+                    continue
+                }
+
+                // Missing edge samples are interpolated, not replaced by text or black pixels.
+                // Completely unavailable edges (e.g. top edge of the screenshot) use the mean.
+                inpaintCompleteEdge(&top, fallback: mean)
+                inpaintCompleteEdge(&bottom, fallback: mean)
+                inpaintCompleteEdge(&left, fallback: mean)
+                inpaintCompleteEdge(&right, fallback: mean)
+                let tl = (inpaintEdgeEnd(top, first: true) + inpaintEdgeEnd(left, first: true)) * 0.5
+                let tr = (inpaintEdgeEnd(top, first: false) + inpaintEdgeEnd(right, first: true)) * 0.5
+                let bl = (inpaintEdgeEnd(bottom, first: true) + inpaintEdgeEnd(left, first: false)) * 0.5
+                let br = (inpaintEdgeEnd(bottom, first: false) + inpaintEdgeEnd(right, first: false)) * 0.5
+                var residual: Float = 0
+                for x in 0..<rw {
+                    let u = Float(x) / Float(max(1, rw - 1))
+                    residual += inpaintRGBError(top[x], tl + (tr - tl) * u)
+                    residual += inpaintRGBError(bottom[x], bl + (br - bl) * u)
+                }
+                for y in 0..<rh {
+                    let v = Float(y) / Float(max(1, rh - 1))
+                    residual += inpaintRGBError(left[y], tl + (bl - tl) * v)
+                    residual += inpaintRGBError(right[y], tr + (br - tr) * v)
+                }
+                residual /= Float(2 * (rw + rh) * 3)
+                if residual < 64 {
+                    gradientCount += 1
+                    for y in 0..<rh {
+                        let v = Float(y) / Float(max(1, rh - 1))
+                        let a = tl + (bl - tl) * v
+                        let b = tr + (br - tr) * v
+                        let step = (b - a) / Float(max(1, rw - 1))
+                        let row = (y0 + y) * rowBytes + x0 * 4
+                        var color = a
+                        for x in 0..<rw {
+                            inpaintStore(output, row + x * 4, inpaintPacked(color))
+                            color += step
+                        }
+                    }
+                } else {
+                    complexCount += 1
+                    top = inpaintSmoothEdge(top)
+                    bottom = inpaintSmoothEdge(bottom)
+                    left = inpaintSmoothEdge(left)
+                    right = inpaintSmoothEdge(right)
+                    // Restrict Accelerate scratch buffers and convolution to this rectangle.
+                    let patchRowBytes = rw * 4
+                    var patch = [UInt8](repeating: 0, count: patchRowBytes * rh)
+                    var blurred = patch
+                    for y in 0..<rh {
+                        let v = Float(y + 1) / Float(rh + 1)
+                        let distanceY = Float(min(y + 1, rh - y))
+                        let row = y * patchRowBytes
+                        for x in 0..<rw {
+                            let u = Float(x + 1) / Float(rw + 1)
+                            let horizontal = left[y] + (right[y] - left[y]) * u
+                            let vertical = top[x] + (bottom[x] - top[x]) * v
+                            let distanceX = Float(min(x + 1, rw - x))
+                            let color = (horizontal * distanceY + vertical * distanceX) /
+                                (distanceX + distanceY)
+                            let packed = inpaintPacked(color)
+                            let offset = row + x * 4
+                            patch[offset] = packed.x; patch[offset + 1] = packed.y
+                            patch[offset + 2] = packed.z; patch[offset + 3] = packed.w
+                        }
+                    }
+                    // A channel-wise box filter applies identically to RGBA and ARGB layouts.
+                    let kernel = UInt32(min(7, max(1, (min(rw, rh) / 4) | 1)))
+                    let error = patch.withUnsafeMutableBytes { sourceBytes in
+                        blurred.withUnsafeMutableBytes { destinationBytes in
+                            var sourceBuffer = vImage_Buffer(data: sourceBytes.baseAddress!,
+                                height: vImagePixelCount(rh), width: vImagePixelCount(rw), rowBytes: patchRowBytes)
+                            var destinationBuffer = vImage_Buffer(data: destinationBytes.baseAddress!,
+                                height: vImagePixelCount(rh), width: vImagePixelCount(rw), rowBytes: patchRowBytes)
+                            return vImageBoxConvolve_ARGB8888(&sourceBuffer, &destinationBuffer, nil,
+                                0, 0, kernel, kernel, nil, vImage_Flags(kvImageEdgeExtend))
+                        }
+                    }
+                    guard error == kvImageNoError else {
+                        AppPaths.log("inpaint failed: vImageBoxConvolve error=\(error)")
+                        return false
+                    }
+                    blurred.withUnsafeBytes { blurredBytes in
+                        for y in 0..<rh {
+                            memcpy(output + (y0 + y) * rowBytes + x0 * 4,
+                                   blurredBytes.baseAddress! + y * patchRowBytes, patchRowBytes)
+                        }
+                    }
+                }
+            }
+            return true
+        }
+        guard succeeded else { return nil }
+        let image = context.makeImage()
+        AppPaths.log("inpaint size=\(w)x\(h) regions=\(boxes.count) pixels=\(filledPixels) flat=\(flatCount) gradient=\(gradientCount) complex=\(complexCount) elapsed=\(started.duration(to: .now))")
+        return image
+    }
+
+    private typealias InpaintColor = SIMD4<Float>
+
+    private static func inpaintEdgeSample(_ source: UnsafeBufferPointer<UInt8>, _ excluded: [UInt8],
+                                          _ w: Int, _ h: Int, _ rowBytes: Int,
+                                          _ x: Int, _ y: Int, _ dx: Int, _ dy: Int) -> InpaintColor {
+        for distance in 0..<24 {
+            let sx = x + dx * distance, sy = y + dy * distance
+            guard sx >= 0, sx < w, sy >= 0, sy < h else { break }
+            if excluded[sy * w + sx] == 0 {
+                let offset = sy * rowBytes + sx * 4
+                return InpaintColor(Float(source[offset]), Float(source[offset + 1]),
+                                    Float(source[offset + 2]), Float(source[offset + 3]))
+            }
+        }
+        return InpaintColor(repeating: -1)
+    }
+
+    private static func inpaintCompleteEdge(_ edge: inout [InpaintColor], fallback: InpaintColor) {
+        guard let first = edge.firstIndex(where: { $0.w >= 0 }) else {
+            for index in edge.indices { edge[index] = fallback }
+            return
+        }
+        for index in 0..<first { edge[index] = edge[first] }
+        var last = first
+        for index in (first + 1)..<edge.count where edge[index].w >= 0 {
+            let delta = (edge[index] - edge[last]) / Float(index - last)
+            if index - last > 1 {
+                for gap in (last + 1)..<index { edge[gap] = edge[last] + delta * Float(gap - last) }
+            }
+            last = index
+        }
+        if last + 1 < edge.count {
+            for index in (last + 1)..<edge.count { edge[index] = edge[last] }
+        }
+    }
+
+    private static func inpaintEdgeEnd(_ edge: [InpaintColor], first: Bool) -> InpaintColor {
+        let count = min(5, edge.count)
+        let start = first ? 0 : edge.count - count
+        var sum = InpaintColor.zero
+        for index in start..<(start + count) { sum += edge[index] }
+        return sum / Float(count)
+    }
+
+    private static func inpaintSmoothEdge(_ edge: [InpaintColor]) -> [InpaintColor] {
+        let radius = 3
+        var result = [InpaintColor](repeating: .zero, count: edge.count)
+        var sum = InpaintColor.zero
+        var lo = 0, hi = 0
+        for index in edge.indices {
+            let upper = min(edge.count, index + radius + 1)
+            while hi < upper { sum += edge[hi]; hi += 1 }
+            let lower = max(0, index - radius)
+            while lo < lower { sum -= edge[lo]; lo += 1 }
+            result[index] = sum / Float(hi - lo)
+        }
+        return result
+    }
+
+    private static func inpaintRGBError(_ a: InpaintColor, _ b: InpaintColor) -> Float {
+        let d = a - b
+        return d.x * d.x + d.y * d.y + d.z * d.z
+    }
+
+    private static func inpaintPacked(_ color: InpaintColor) -> SIMD4<UInt8> {
+        SIMD4(UInt8(clamping: Int(color.x.rounded())), UInt8(clamping: Int(color.y.rounded())),
+              UInt8(clamping: Int(color.z.rounded())), UInt8(clamping: Int(color.w.rounded())))
+    }
+
+    private static func inpaintStore(_ ptr: UnsafeMutablePointer<UInt8>, _ offset: Int, _ color: SIMD4<UInt8>) {
+        ptr[offset] = color.x; ptr[offset + 1] = color.y
+        ptr[offset + 2] = color.z; ptr[offset + 3] = color.w
+    }
+
+
+    /// 采样某个区域附近的背景色（用于决定译文文字颜色）
+    static func backgroundColor(of image: CGImage, around rect: CGRect) -> (r: CGFloat, g: CGFloat, b: CGFloat, luminance: CGFloat) {
+        let w = image.width, h = image.height
+        guard let data = image.dataProvider?.data,
+              let ptr = CFDataGetBytePtr(data) else {
+            return (1, 1, 1, 1)
+        }
+        let bpr = image.bytesPerRow
+        let x0 = max(0, Int(rect.minX)), y0 = max(0, Int(rect.minY))
+        let x1 = min(w, Int(rect.maxX)), y1 = min(h, Int(rect.maxY))
+        guard x1 > x0, y1 > y0 else { return (1, 1, 1, 1) }
+        // 取区域内出现频率最高的颜色（众数），最能代表背景
+        var counts: [Int: Int] = [:]
+        let stepX = max(1, (x1 - x0) / 20), stepY = max(1, (y1 - y0) / 20)
+        for y in stride(from: y0, to: y1, by: stepY) {
+            for x in stride(from: x0, to: x1, by: stepX) {
+                let o = y * bpr + x * 4
+                let key = (Int(ptr[o]) << 16) | (Int(ptr[o + 1]) << 8) | Int(ptr[o + 2])
+                counts[key, default: 0] += 1
+            }
+        }
+        guard let best = counts.max(by: { $0.value < $1.value })?.key else { return (1, 1, 1, 1) }
+        let r = CGFloat((best >> 16) & 0xFF) / 255
+        let g = CGFloat((best >> 8) & 0xFF) / 255
+        let b = CGFloat(best & 0xFF) / 255
+        let lum = 0.299 * r + 0.587 * g + 0.114 * b
+        return (r, g, b, lum)
+    }
+
+    // MARK: - 译文排版
+
+    struct TextLayout {
+        var attributedString: NSAttributedString
+        var frame: CGRect
+        var fontSize: CGFloat
+    }
+
+    /// 为一个文字区域排版译文：自动换行 + 自动调整字号，尽量贴合原文区域
+    static func layout(text: String, in region: CGRect, angle: CGFloat,
+                       fontName: String, maxFontSize: CGFloat, minFontSize: CGFloat,
+                       color: NSColor, isRTL: Bool, allowOverflow: Bool,
+                       availableHeight: CGFloat = .greatestFiniteMagnitude) -> TextLayout? {
+        guard !text.isEmpty, region.width > 2, region.height > 2 else { return nil }
+
+        // 原文高度决定基准字号
+        let baseSize = min(maxFontSize, max(minFontSize, region.height * 0.82))
+        // 译文通常比原文长：允许向下扩展
+        var candidateSizes: [CGFloat] = []
+        var s = baseSize
+        while s >= minFontSize {
+            candidateSizes.append(s)
+            s -= 1.0
+            if candidateSizes.count > 40 { break }
+        }
+
+        for size in candidateSizes {
+            let font = NSFont(name: fontName, size: size) ?? NSFont.systemFont(ofSize: size)
+            let para = NSMutableParagraphStyle()
+            para.lineBreakMode = .byWordWrapping
+            para.alignment = isRTL ? .right : .natural
+            para.lineSpacing = 0
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font, .foregroundColor: color, .paragraphStyle: para,
+            ]
+            let attr = NSAttributedString(string: text, attributes: attrs)
+
+            // 目标宽度：原文宽度（保持原排版宽度）
+            let targetWidth = max(region.width, 40)
+            let bounding = attr.boundingRect(with: CGSize(width: targetWidth, height: .greatestFiniteMagnitude),
+                                             options: [.usesLineFragmentOrigin, .usesFontLeading])
+            // 允许高度方向溢出 1.6 倍（译文比原文长是常态）
+            let allowedHeight = min(availableHeight, region.height * (allowOverflow ? 1.6 : 1.05))
+            if bounding.height <= allowedHeight {
+                return TextLayout(attributedString: attr, frame: bounding, fontSize: size)
+            }
+        }
+        // 用最小字号兜底
+        let font = NSFont(name: fontName, size: minFontSize) ?? NSFont.systemFont(ofSize: minFontSize)
+        let para = NSMutableParagraphStyle()
+        para.lineBreakMode = .byWordWrapping
+        para.alignment = isRTL ? .right : .natural
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color, .paragraphStyle: para]
+        let attr = NSAttributedString(string: text, attributes: attrs)
+        let bounding = attr.boundingRect(with: CGSize(width: max(region.width, 40), height: .greatestFiniteMagnitude),
+                                         options: [.usesLineFragmentOrigin, .usesFontLeading])
+        return TextLayout(attributedString: attr, frame: bounding, fontSize: minFontSize)
+    }
+
+    // MARK: - 合成
+
+    /// 把译文绘制到图像上（原文已被修补）。
+    /// 返回合成后的图像与每段的可点击区域。
+    struct Composite {
+        var image: CGImage
+        var hitRegions: [Int: CGRect]
+    }
+
+    static func composite(base: CGImage,
+                          lines: [OCRLine],
+                          translations: [Int: String],
+                          style: OverlayStyle) -> Composite? {
+        let w = base.width
+        // 先测量完整译文，再创建画布，避免文字已在 CGImage 内被截断。
+        var prepared: [(line: OCRLine, layout: TextLayout, rect: CGRect,
+                        bg: (r: CGFloat, g: CGFloat, b: CGFloat, luminance: CGFloat))] = []
+        var outputHeight = CGFloat(base.height)
+        var hit: [Int: CGRect] = [:]
+        for line in lines {
+            guard let text = translations[line.id], !text.isEmpty else { continue }
+            let region = line.boundingBox
+            let bg = backgroundColor(of: base, around: region)
+            // 文字颜色：背景暗则用亮色
+            let textColor: NSColor
+            if let custom = style.customTextColor {
+                textColor = custom
+            } else {
+                textColor = bg.luminance > 0.55
+                    ? NSColor(red: 0.08, green: 0.08, blue: 0.1, alpha: 1)
+                    : NSColor(red: 0.97, green: 0.97, blue: 0.98, alpha: 1)
+            }
+
+            guard let lay = layout(text: text, in: region, angle: line.angle,
+                                   fontName: style.fontName,
+                                   maxFontSize: style.maxFontSize * style.fontScale,
+                                   minFontSize: max(7, style.minFontSize * style.fontScale),
+                                   color: textColor, isRTL: style.isRTL,
+                                   allowOverflow: true,
+                                   availableHeight: max(0, CGFloat(base.height) - region.minY - 2)) else { continue }
+
+            // 绘制位置：左上对齐原文区域；译文比原文短时保持原起点
+            let drawRect = CGRect(x: region.minX, y: region.minY,
+                                  width: max(lay.frame.width, region.width),
+                                  height: ceil(lay.frame.height) + 2)
+            prepared.append((line, lay, drawRect, bg))
+            outputHeight = max(outputHeight, drawRect.maxY + 2)
+            hit[line.id] = drawRect
+        }
+        let h = Int(ceil(outputHeight))
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        // 只保留原文字的修补区域，其余像素透明；底层软件继续实时显示。
+        // CGImage 的裁剪坐标从左上开始，CGContext 的绘图坐标从左下开始。
+        let sourceBounds = CGRect(x: 0, y: 0, width: w, height: base.height)
+        for line in lines {
+            for sourceRegion in line.sourceRegions ?? [line.boundingBox] {
+                let rect = sourceRegion.insetBy(dx: -2, dy: -2).integral.intersection(sourceBounds)
+                guard !rect.isNull, !rect.isEmpty, let patch = base.cropping(to: rect) else { continue }
+                ctx.draw(patch, in: CGRect(x: rect.minX, y: CGFloat(h) - rect.maxY,
+                                          width: rect.width, height: rect.height))
+            }
+        }
+        NSGraphicsContext.saveGraphicsState()
+        ctx.translateBy(x: 0, y: CGFloat(h))
+        ctx.scaleBy(x: 1, y: -1)
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+        for item in prepared {
+            let line = item.line, lay = item.layout, drawRect = item.rect, bg = item.bg
+            let region = line.boundingBox
+            // 译文过长时加柔和半透明底，避免压到下方内容看不清
+            if lay.frame.height > region.height * 1.15 || lay.frame.width > region.width * 1.05 {
+                let pad: CGFloat = 3
+                let bgRect = drawRect.insetBy(dx: -pad, dy: -pad)
+                let path = NSBezierPath(rect: bgRect)
+                NSColor(red: bg.r, green: bg.g, blue: bg.b, alpha: style.backdropOpacity).setFill()
+                path.fill()
+            }
+
+            // 旋转绘制（保持原文方向）
+            if abs(line.angle) > 0.02 {
+                ctx.saveGState()
+                ctx.translateBy(x: region.minX, y: region.minY)
+                ctx.rotate(by: line.angle)
+                lay.attributedString.draw(with: CGRect(x: 0, y: 0, width: lay.frame.width, height: lay.frame.height),
+                                          options: [.usesLineFragmentOrigin, .usesFontLeading])
+                ctx.restoreGState()
+            } else {
+                lay.attributedString.draw(with: drawRect,
+                                          options: [.usesLineFragmentOrigin, .usesFontLeading])
+            }
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        AppPaths.log("overlay layout source=\(base.width)x\(base.height) output=\(w)x\(h) regions=\(prepared.count)")
+        guard let img = ctx.makeImage() else { return nil }
+        return Composite(image: img, hitRegions: hit)
+    }
+}
+
+/// 译文外观样式
+struct OverlayStyle: Codable, Equatable {
+    var fontName: String = "PingFang SC"
+    var fontScale: CGFloat = 1.0
+    var maxFontSize: CGFloat = 34
+    var minFontSize: CGFloat = 9
+    /// 译文溢出原文区域时的背景衬底不透明度
+    var backdropOpacity: CGFloat = 0.82
+    /// 自定义文字颜色（nil = 自动根据背景明暗决定）
+    var customTextColor: NSColor?
+    /// 是否自动关闭悬浮窗口（秒，0 = 不自动关闭）
+    var autoCloseSeconds: Double = 0
+    var isRTL: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case fontName, fontScale, maxFontSize, minFontSize, backdropOpacity, autoCloseSeconds, isRTL, colorComponents
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        fontName = try c.decodeIfPresent(String.self, forKey: .fontName) ?? "PingFang SC"
+        fontScale = try c.decodeIfPresent(CGFloat.self, forKey: .fontScale) ?? 1.0
+        maxFontSize = try c.decodeIfPresent(CGFloat.self, forKey: .maxFontSize) ?? 34
+        minFontSize = try c.decodeIfPresent(CGFloat.self, forKey: .minFontSize) ?? 9
+        backdropOpacity = try c.decodeIfPresent(CGFloat.self, forKey: .backdropOpacity) ?? 0.82
+        autoCloseSeconds = try c.decodeIfPresent(Double.self, forKey: .autoCloseSeconds) ?? 0
+        isRTL = try c.decodeIfPresent(Bool.self, forKey: .isRTL) ?? false
+        if let comps = try c.decodeIfPresent([CGFloat].self, forKey: .colorComponents), comps.count == 4 {
+            customTextColor = NSColor(srgbRed: comps[0], green: comps[1], blue: comps[2], alpha: comps[3])
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(fontName, forKey: .fontName)
+        try c.encode(fontScale, forKey: .fontScale)
+        try c.encode(maxFontSize, forKey: .maxFontSize)
+        try c.encode(minFontSize, forKey: .minFontSize)
+        try c.encode(backdropOpacity, forKey: .backdropOpacity)
+        try c.encode(autoCloseSeconds, forKey: .autoCloseSeconds)
+        try c.encode(isRTL, forKey: .isRTL)
+        if let col = customTextColor?.usingColorSpace(.sRGB) {
+            try c.encode([col.redComponent, col.greenComponent, col.blueComponent, col.alphaComponent],
+                         forKey: .colorComponents)
+        }
+    }
+}
+
+/// 外观设置存储
+@MainActor
+final class AppearanceStore: ObservableObject {
+    static let shared = AppearanceStore()
+
+    @Published var style: OverlayStyle {
+        didSet { save() }
+    }
+    /// 悬浮窗口行为：置顶 / 普通
+    @Published var alwaysOnTop: Bool {
+        didSet { UserDefaults.standard.set(alwaysOnTop, forKey: "ui.alwaysOnTop") }
+    }
+
+    private init() {
+        let d = UserDefaults.standard
+        if let data = d.data(forKey: "ui.style"),
+           let decoded = try? JSONDecoder().decode(OverlayStyle.self, from: data) {
+            style = decoded
+        } else {
+            style = OverlayStyle()
+        }
+        alwaysOnTop = d.object(forKey: "ui.alwaysOnTop") as? Bool ?? true
+    }
+
+    private func save() {
+        if let data = try? JSONEncoder().encode(style) {
+            UserDefaults.standard.set(data, forKey: "ui.style")
+        }
+    }
+
+    /// 可用字体列表
+    static var availableFonts: [String] {
+        let preferred = ["PingFang SC", "Hiragino Sans GB", "STHeiti", "Songti SC", "Kaiti SC",
+                         "SF Pro", "Helvetica Neue", "Arial", "Menlo"]
+        let installed = Set(NSFontManager.shared.availableFontFamilies)
+        return preferred.filter { installed.contains($0) }
+    }
+}

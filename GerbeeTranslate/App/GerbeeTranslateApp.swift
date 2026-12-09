@@ -1,0 +1,194 @@
+import SwiftUI
+import AppKit
+import KeyboardShortcuts
+
+@main
+struct GerbeeTranslateApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @StateObject private var flow = TranslationFlowController.shared
+
+    var body: some Scene {
+        // 主窗口：设置界面
+        Window("GerbeeTranslate", id: "settings") {
+            SettingsRootView()
+                .frame(minWidth: 860, minHeight: 600)
+        }
+        .windowStyle(.hiddenTitleBar)
+        .windowResizability(.contentMinSize)
+        .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("关于 GerbeeTranslate") {
+                    NSApp.orderFrontStandardAboutPanel(options: [
+                        .applicationName: "GerbeeTranslate",
+                        .applicationVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0",
+                    ])
+                }
+            }
+            CommandGroup(after: .appInfo) {
+                Button("打开设置…") {
+                    delegate.showSettings()
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
+            CommandMenu("翻译") {
+                Button("翻译选中文字") {
+                    Task { await TranslationFlowController.shared.translateSelectedText() }
+                }
+                .keyboardShortcut("t", modifiers: [.option])
+                Button("截图区域翻译") {
+                    Task { await TranslationFlowController.shared.translateScreenshot() }
+                }
+                .keyboardShortcut("a", modifiers: [.option])
+                Button("智能翻译") {
+                    Task { await TranslationFlowController.shared.smartTranslate() }
+                }
+                .keyboardShortcut("s", modifiers: [.option])
+                Divider()
+                Button("查看截图译文…") {
+                    OverlayWindowController.shared.showDetails()
+                }
+                Button("清除截图译文") {
+                    OverlayWindowController.shared.close()
+                }
+                Divider()
+                Button("释放推理内存") {
+                    OCRService.shared.releaseMemory()
+                    LocalLLMService.shared.releaseMemory()
+                }
+            }
+        }
+    }
+}
+
+/// App 代理：菜单栏图标、权限检查、启动初始化
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var statusItem: NSStatusItem?
+    private var settingsWindow: NSWindow?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        AppPaths.ensureDirectories()
+        AppPaths.log("GerbeeTranslate launched")
+
+        // 初始化各子系统（触发单例创建）
+        _ = ShortcutManager.shared
+        _ = OCRModelRegistry.shared
+        _ = LLMModelRegistry.shared
+        _ = AppProfileStore.shared
+        _ = APIConfigStore.shared
+        _ = AppearanceStore.shared
+
+        setupMenuBar()
+        checkPermissions()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        // 主程序不退出：菜单栏与设置页面始终可用
+        false
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        // 退出时终止 Helper 进程，确保不留孤儿进程
+        OCRService.shared.releaseMemory()
+        LocalLLMService.shared.releaseMemory()
+        AppPaths.log("GerbeeTranslate terminated")
+    }
+
+    // MARK: - 菜单栏
+
+    private func setupMenuBar() {
+        let showMenuBar = UserDefaults.standard.object(forKey: "general.showMenuBarIcon") as? Bool ?? true
+        guard showMenuBar else { return }
+
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = item.button {
+            if let img = NSImage(named: "MenuBarIcon") {
+                img.isTemplate = true
+                img.size = NSSize(width: 18, height: 18)
+                button.image = img
+            } else {
+                button.image = NSImage(systemSymbolName: "character.bubble", accessibilityDescription: "GerbeeTranslate")
+            }
+            button.toolTip = "GerbeeTranslate"
+        }
+
+        let menu = NSMenu()
+        menu.addItem(NSMenuItem(title: "翻译选中文字", action: #selector(translateSelection), keyEquivalent: "t"))
+        menu.addItem(NSMenuItem(title: "截图区域翻译", action: #selector(translateScreenshot), keyEquivalent: "a"))
+        menu.addItem(NSMenuItem(title: "智能翻译", action: #selector(smartTranslate), keyEquivalent: "s"))
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "查看截图译文…", action: #selector(showScreenshotTranslation), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "清除截图译文", action: #selector(clearScreenshotTranslation), keyEquivalent: ""))
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "设置…", action: #selector(showSettings), keyEquivalent: ","))
+        menu.addItem(NSMenuItem(title: "释放推理内存", action: #selector(releaseMemory), keyEquivalent: ""))
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "退出 GerbeeTranslate", action: #selector(quit), keyEquivalent: "q"))
+        for mi in menu.items where mi.action != nil && mi.target == nil {
+            mi.target = self
+        }
+        item.menu = menu
+        statusItem = item
+    }
+
+    @objc private func translateSelection() {
+        Task { await TranslationFlowController.shared.translateSelectedText() }
+    }
+
+    @objc private func translateScreenshot() {
+        Task { await TranslationFlowController.shared.translateScreenshot() }
+    }
+
+    @objc private func smartTranslate() {
+        Task { await TranslationFlowController.shared.smartTranslate() }
+    }
+
+    @objc private func showScreenshotTranslation() {
+        OverlayWindowController.shared.showDetails()
+    }
+
+    @objc private func clearScreenshotTranslation() {
+        OverlayWindowController.shared.close()
+    }
+
+    @objc private func releaseMemory() {
+        OCRService.shared.releaseMemory()
+        LocalLLMService.shared.releaseMemory()
+    }
+
+    @objc private func quit() {
+        NSApp.terminate(nil)
+    }
+
+    @objc func showSettings() {
+        NSApp.activate(ignoringOtherApps: true)
+        // SwiftUI 的 Window scene 由系统管理，这里通过查找已有窗口并前置
+        for w in NSApp.windows where w.title == "GerbeeTranslate" || w.identifier?.rawValue.contains("settings") == true {
+            w.makeKeyAndOrderFront(nil)
+            return
+        }
+        // 没有窗口时创建一个新的设置窗口
+        let hosting = NSHostingView(rootView: SettingsRootView())
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 640),
+                         styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                         backing: .buffered, defer: false)
+        w.title = "GerbeeTranslate"
+        w.titlebarAppearsTransparent = true
+        w.contentView = hosting
+        w.center()
+        w.makeKeyAndOrderFront(nil)
+        settingsWindow = w
+    }
+
+    // MARK: - 权限
+
+    private func checkPermissions() {
+        // 首次启动时请求辅助功能权限（用于文本模式与全局快捷键）
+        if !AXIsProcessTrusted() {
+            AppPaths.log("accessibility permission not granted yet")
+        }
+        if !ScreenCapture.hasPermission() {
+            AppPaths.log("screen recording permission not granted yet")
+        }
+    }
+}

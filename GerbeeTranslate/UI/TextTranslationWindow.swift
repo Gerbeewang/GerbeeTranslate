@@ -9,6 +9,8 @@ final class TextTranslationWindowController: NSObject {
 
     private var panel: NSPanel?
     private var autoCloseTimer: Timer?
+    private var followUpSession: TranslationFollowUpSession?
+    private var generation = 0
 
     /// 显示加载状态
     func showLoading(near rect: CGRect?, message: String) {
@@ -24,20 +26,28 @@ final class TextTranslationWindowController: NSObject {
 
     /// 显示翻译结果
     func show(result: TranslationDispatcher.TextResult, near rect: CGRect?,
-              target: Language, autoCloseSeconds: Double) {
+              target: Language, autoCloseSeconds: Double,
+              context: AppContext? = nil, selection: ModelSelection? = nil) {
+        let session = TranslationFollowUpSession(original: result.original, translation: result.translation,
+            target: target, context: context ?? result.context, selection: selection ?? .current())
+        session.onInteraction = { [weak self] in
+            self?.autoCloseTimer?.invalidate()
+            self?.autoCloseTimer = nil
+        }
         present(view: TextTranslationView(
-            state: .result(result, target),
+            state: .result(result, target, session),
             onClose: { [weak self] in self?.close() }
         ), near: rect, autoClose: autoCloseSeconds)
+        followUpSession = session
     }
 
     private func present(view: TextTranslationView, near rect: CGRect?, autoClose: Double) {
         close()
-        let size = CGSize(width: 400, height: 260)
+        let size = CGSize(width: 440, height: 310)
         let hosting = NSHostingView(rootView: view)
         hosting.frame = NSRect(origin: .zero, size: size)
 
-        let p = NSPanel(contentRect: NSRect(origin: .zero, size: size),
+        let p = TextResultPanel(contentRect: NSRect(origin: .zero, size: size),
                         styleMask: [.nonactivatingPanel, .borderless, .resizable],
                         backing: .buffered, defer: false)
         p.level = AppearanceStore.shared.alwaysOnTop ? .floating : .normal
@@ -47,7 +57,9 @@ final class TextTranslationWindowController: NSObject {
         p.isMovable = true
         p.isMovableByWindowBackground = true
         p.hidesOnDeactivate = false
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        p.isReleasedWhenClosed = false
+        p.onClose = { [weak self] in self?.close() }
+        p.collectionBehavior = [.canJoinAllApplications, .fullScreenAuxiliary, .transient]
         p.contentView = hosting
 
         // 定位：靠近选中文字，不遮挡主要阅读区域（优先放在选区下方）
@@ -72,21 +84,35 @@ final class TextTranslationWindowController: NSObject {
         panel = p
 
         if autoClose > 0 {
+            let currentGeneration = generation
             autoCloseTimer = Timer.scheduledTimer(withTimeInterval: autoClose, repeats: false) { [weak self] _ in
-                Task { @MainActor in self?.close() }
+                Task { @MainActor in
+                    guard self?.generation == currentGeneration else { return }
+                    self?.close()
+                }
             }
         }
     }
 
     func close() {
+        generation += 1
         autoCloseTimer?.invalidate()
         autoCloseTimer = nil
         panel?.orderOut(nil)
         panel?.close()
         panel = nil
+        followUpSession?.end()
+        followUpSession = nil
     }
 
     var isVisible: Bool { panel?.isVisible ?? false }
+}
+
+private final class TextResultPanel: NSPanel {
+    var onClose: (() -> Void)?
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+    override func cancelOperation(_ sender: Any?) { onClose?() }
 }
 
 /// 文本翻译浮窗内容
@@ -94,7 +120,7 @@ struct TextTranslationView: View {
     enum State {
         case loading(String)
         case error(String, String?)
-        case result(TranslationDispatcher.TextResult, Language)
+        case result(TranslationDispatcher.TextResult, Language, TranslationFollowUpSession)
     }
 
     let state: State
@@ -148,7 +174,7 @@ struct TextTranslationView: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                    case .result(let r, let target):
+                    case .result(let r, let target, let session):
                         // 原文
                         VStack(alignment: .leading, spacing: 3) {
                             Text("原文")
@@ -165,10 +191,7 @@ struct TextTranslationView: View {
                             Text("译文 · \(target.displayName)")
                                 .font(.system(size: 10, weight: .medium))
                                 .foregroundStyle(.secondary)
-                            Text(r.translation)
-                                .font(.system(size: 14, weight: .medium))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            TranslationResultBlockView(session: session, blockID: 0)
                         }
                         .padding(8)
                         .background(Color.accentColor.opacity(0.08))
@@ -195,32 +218,11 @@ struct TextTranslationView: View {
                             }
                         }
 
-                        // 操作按钮
-                        HStack(spacing: 8) {
-                            Button {
-                                copy(r.translation, label: "已复制译文")
-                            } label: {
-                                Label("复制译文", systemImage: "doc.on.doc")
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-
-                            Button {
-                                copy("原文：\n\(r.original)\n\n译文：\n\(r.translation)", label: "已复制全部")
-                            } label: {
-                                Label("复制全部", systemImage: "doc.on.doc.fill")
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-
-                            Spacer()
-
-                            if showCopied {
-                                Text(copiedLabel)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.green)
-                            }
-                        }
+                        Button("复制全部") {
+                            session.onInteraction?()
+                            copy("原文：\n\(r.original)\n\n译文：\n\(session.translations[0] ?? r.translation)", label: "已复制全部")
+                        }.controlSize(.small)
+                        if showCopied { Text(copiedLabel).font(.caption).foregroundStyle(.green) }
                     }
                 }
                 .padding(12)

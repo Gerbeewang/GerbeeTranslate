@@ -123,7 +123,10 @@ case "$SIGN_MODE" in
     if [ -z "$IDENTITY" ] && security find-identity -v -p codesigning 2>/dev/null | grep -q "GerbeeTranslate Local Signing"; then
       IDENTITY="GerbeeTranslate Local Signing"
     fi
-    if [ -n "$IDENTITY" ]; then
+    if [ "$IDENTITY" = "-" ]; then
+      echo "    使用 Ad-hoc 签名（未经 Apple 公证）"
+      SIGN_ARGS=(-s - --force --timestamp=none)
+    elif [ -n "$IDENTITY" ]; then
       echo "    使用本地签名证书：${IDENTITY}（TCC 授权在重编译后保留）"
       SIGN_ARGS=(-s "$IDENTITY" --force --timestamp=none)
     else
@@ -190,12 +193,25 @@ GerbeeTranslate 安装说明
    Option + A  截图区域翻译（调用 OCR）
    Option + S  智能模式
 
+4. 新功能：
+   Option + Q  打开文本翻译输入框
+   Option + W  开始或停止固定区域实时翻译
+
 说明：
-• 本应用未使用 Apple Developer ID 签名，首次打开时可能提示「无法验证开发者」。
-  右键点击应用图标 → 打开，即可正常启动。
-• OCR 与本地语言模型完全在本地运行，不上传截图。
+• 运行环境为 Apple Silicon，应用部署目标为 macOS 15.0。
+• 本地 OCR 和语言模型在本机推理。切换到 API 模式会向所选服务发送待处理文字。
+• 安装包不附模型权重。请在设置中导入模型或配置支持的 API。
 • 模型文件保存在 ~/Library/Application Support/GerbeeTranslate/，删除应用不会删除模型。
 TXT
+
+if [ "$SIGN_MODE" != "developerid" ] || [ "$NOTARIZE" != "1" ]; then
+  cat >> "$STAGE/安装说明.txt" <<'TXT'
+
+此构建未经过 Apple 公证。首次尝试启动后，macOS 可能会提示无法验证开发者。
+请先核对发布页的 SHA-256。确认来源可信后，可查看 Apple 的单个应用打开说明：
+https://support.apple.com/zh-cn/102445
+TXT
+fi
 
 hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
 rm -rf "$(dirname "$STAGE")"   # 清理暂存目录，避免残留 .app 被索引

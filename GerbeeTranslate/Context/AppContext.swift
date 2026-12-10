@@ -282,6 +282,22 @@ final class AppContextDetector: ObservableObject {
         var isSelf: Bool
     }
 
+    /// Context for text entry without a screen rectangle. Use the saved PID before showing our window.
+    func context(for frontmost: Snapshot) -> AppContext? {
+        guard detectApp else { return nil }
+        let override = ToolbarPreferences.shared.resolvedOverride()
+        if override.mode != .auto { return manualContext(profileID: override.profileID) }
+        guard !frontmost.isSelf, !frontmost.bundleID.isEmpty else { return nil }
+        let profile = AppProfileStore.shared.profile(forBundleID: frontmost.bundleID)
+        let window = listWindows().first { $0.pid == frontmost.pid }
+        let context = AppContext(appName: frontmost.appName, bundleID: frontmost.bundleID,
+                                 pid: frontmost.pid, windowTitle: useWindowTitle ? window?.title : nil,
+                                 windowBounds: window?.bounds, profileID: profile?.id,
+                                 domain: detectDomain ? profile?.domain : nil, coverage: 1, allWindows: [])
+        lastContext = context
+        return context
+    }
+
     /// 截图完成后：结合截图区域判定主要上下文
     func resolveContext(selection: CGRect, frontmost: Snapshot) -> AppContext {
         let windows = listWindows()

@@ -37,7 +37,7 @@ enum ScreenCapture {
         }
         guard let display = best else { throw CaptureError.noDisplay }
 
-        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let filter = filterExcludingSelf(for: display, content: content)
         let config = SCStreamConfiguration()
         // 截取区域（显示器局部坐标）
         let displayFrame = CGRect(x: display.frame.origin.x, y: display.frame.origin.y,
@@ -74,6 +74,90 @@ enum ScreenCapture {
         } catch {
             throw CaptureError.failed(error.localizedDescription)
         }
+    }
+
+    /// A fixed display region restricted to the window the user originally selected.
+    /// New windows, notifications and our own overlay panels cannot enter its frames.
+    @MainActor
+    struct LiveRegion {
+        private let filter: SCContentFilter
+        private let configuration: SCStreamConfiguration
+        private let sourceWindowID: CGWindowID
+        private let sourceOwner: pid_t
+        private let rect: CGRect
+
+        init(selection: SelectionResult, sourcePID: pid_t) async throws {
+            let region = selection.rect
+            guard let windowID = Self.topWindow(containing: region, owner: sourcePID) else {
+                throw CaptureError.failed("请在当前应用的同一个窗口内完整框选需要翻译的区域。")
+            }
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            guard let displayID = selection.screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
+                  let display = content.displays.first(where: { $0.displayID == displayID }) else {
+                throw CaptureError.noDisplay
+            }
+            guard let window = content.windows.first(where: {
+                $0.windowID == windowID && $0.owningApplication?.processID == sourcePID
+            }) else {
+                throw CaptureError.failed("找不到所选窗口，请保持该窗口可见并重新框选。")
+            }
+            sourceWindowID = windowID
+            sourceOwner = sourcePID
+            rect = region
+            // Use a display filter rather than desktopIndependentWindow. Its
+            // sourceRect stays in display coordinates when the window moves.
+            filter = SCContentFilter(display: display, including: [window])
+            let configuration = SCStreamConfiguration()
+            configuration.sourceRect = region.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
+            configuration.width = max(1, Int((selection.rect.width * selection.scale).rounded()))
+            configuration.height = max(1, Int((selection.rect.height * selection.scale).rounded()))
+            configuration.scalesToFit = false
+            configuration.showsCursor = false
+            configuration.captureResolution = .best
+            self.configuration = configuration
+        }
+
+        func capture() async throws -> CGImage {
+            try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+        }
+
+        var sourceIsVisible: Bool { Self.topWindow(containing: rect, owner: sourceOwner) == sourceWindowID }
+
+        /// Core Graphics returns on-screen windows in front-to-back order. Skip
+        /// this process and look only at regular app windows, as the context detector does.
+        private static func topWindow(containing rect: CGRect, owner: pid_t) -> CGWindowID? {
+            guard owner != ProcessInfo.processInfo.processIdentifier,
+                  let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                           kCGNullWindowID) as? [[String: Any]] else { return nil }
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+            for info in windows {
+                guard let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid != ownPID,
+                      info[kCGWindowLayer as String] as? Int == 0,
+                      let bounds = info[kCGWindowBounds as String] as? [String: Any],
+                      let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                      frame.width > 40, frame.height > 40,
+                      frame.intersects(rect) else { continue }
+                // A different window covering any of the region would make the
+                // in-place overlay appear over content belonging to that window.
+                guard pid == owner, frame.contains(rect.insetBy(dx: 1, dy: 1)) else { return nil }
+                return info[kCGWindowNumber as String] as? CGWindowID
+            }
+            return nil
+        }
+    }
+
+    private static func currentApplication(in content: SCShareableContent) -> SCRunningApplication? {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        return content.applications.first(where: { $0.processID == pid })
+            ?? content.windows.lazy.compactMap(\.owningApplication).first(where: { $0.processID == pid })
+    }
+
+    private static func filterExcludingSelf(for display: SCDisplay, content: SCShareableContent) -> SCContentFilter {
+        if let app = currentApplication(in: content) {
+            return SCContentFilter(display: display, excludingApplications: [app], exceptingWindows: [])
+        }
+        // With no shareable window for this process there is nothing to exclude.
+        return SCContentFilter(display: display, excludingWindows: [])
     }
 
     static func displayScale(for display: SCDisplay) -> CGFloat {

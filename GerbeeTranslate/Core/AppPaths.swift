@@ -3,6 +3,7 @@ import Foundation
 /// 应用内所有目录的唯一事实来源。
 /// 模型与应用程序分离：删除 .app 不会影响 ~/Library/Application Support/GerbeeTranslate 下的模型文件。
 enum AppPaths {
+    private static let logLock = NSLock()
     static let appSupport: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("GerbeeTranslate", isDirectory: true)
@@ -62,14 +63,16 @@ enum AppPaths {
     }
 
     static func log(_ message: String) {
-        let line = "[\(ISO8601DateFormatter().string(from: Date()))] \(message)\n"
-        let url = logs.appendingPathComponent("gerbee.log")
-        if let handle = try? FileHandle(forWritingTo: url) {
-            handle.seekToEndOfFile()
-            handle.write(Data(line.utf8))
-            try? handle.close()
-        } else {
-            try? Data(line.utf8).write(to: url)
+        logLock.withLock {
+            let line = "[\(ISO8601DateFormatter().string(from: Date()))] \(message)\n"
+            let url = logs.appendingPathComponent("gerbee.log")
+            if let handle = try? FileHandle(forWritingTo: url) {
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: Data(line.utf8))
+            } else {
+                try? Data(line.utf8).write(to: url)
+            }
         }
     }
 }

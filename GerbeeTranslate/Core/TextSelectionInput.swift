@@ -17,6 +17,7 @@ struct SelectedTextResult: Sendable {
     enum Method: String {
         case accessibility = "Accessibility API"
         case clipboard = "Cmd+C 备用方案"
+        case manual = "手动输入"
     }
 }
 

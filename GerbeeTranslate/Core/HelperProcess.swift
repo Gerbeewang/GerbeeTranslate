@@ -34,9 +34,8 @@ final class HelperProcess: @unchecked Sendable {
     }
 
     let kind: Kind
-    private(set) var state: State = .stopped {
-        didSet { onStateChange?(state) }
-    }
+    private var currentState: State = .stopped
+    var state: State { lock.withLock { currentState } }
     var onStateChange: ((State) -> Void)?
 
     /// 实际使用的推理后端（由 Helper 报告）
@@ -49,9 +48,13 @@ final class HelperProcess: @unchecked Sendable {
     private var readBuffer = Data()
     private let lock = NSLock()
     private var idleTimer: DispatchSourceTimer?
+    private var idleGeneration = UUID()
+    private var idleHolds: Set<UUID> = []
     private var activeRequests = 0
+    private var loadedConfiguration: Data?
+    private var shuttingDown = false
     private let queue: DispatchQueue
-    private let idleTimeout: TimeInterval
+    private var idleTimeout: TimeInterval
 
     /// 串行化所有对进程的读写
     private let ioQueue: DispatchQueue
@@ -70,80 +73,94 @@ final class HelperProcess: @unchecked Sendable {
 
     // MARK: - 生命周期
 
-    /// 启动进程并加载模型。已运行则直接返回。
-    func ensureRunning(loadRequest: [String: Any]) async throws -> HelperResponse {
-        // 注：返回值在 MainActor 上被读取，通过 nonisolated(unsafe) 传递
-        if isRunning, state == .ready || state == .busy {
-            cancelIdleTimer()
-            return HelperResponse(dict: ["ok": true, "backend": backend, "already_running": true])
+    /// Loading and inference are one queued operation so concurrent requests cannot swap models.
+    func request(_ payload: [String: Any], loading loadRequest: [String: Any],
+                 timeout: TimeInterval = 180) async throws -> HelperResponse {
+        try Task.checkCancellation()
+        let configuration = try JSONSerialization.data(withJSONObject: loadRequest, options: .sortedKeys)
+        let requestData = try JSONSerialization.data(withJSONObject: payload)
+        let cancellation = RequestCancellation()
+        lock.withLock {
+            activeRequests += 1
+            cancelIdleTimerLocked()
         }
-        cancelIdleTimer()
-
-        return try await withCheckedThrowingContinuation { continuation in
-            ioQueue.async { [weak self] in
-                guard let self else { continuation.resume(throwing: HelperError.stopped); return }
-                do {
-                    if self.isRunning { self.terminate() }
-                    try self.launch()
-                    let resp = try self.send(loadRequest)
-                    if let err = resp.error {
-                        self.terminate()
-                        self.setState(.failed(err))
-                        continuation.resume(throwing: HelperError.loadFailed(err))
-                        return
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                ioQueue.async {
+                    let result = Result {
+                        try cancellation.check()
+                        do {
+                            if !self.isRunning || self.loadedConfiguration != configuration {
+                                if self.isRunning { self.terminateOnQueue() }
+                                self.setState(.launching)
+                                try self.launch()
+                                let loaded = try self.send(configuration)
+                                if let error = loaded.error { throw HelperError.loadFailed(error) }
+                                self.backend = loaded.backend ?? ""
+                                self.loadMilliseconds = loaded["load_ms"] as? Int ?? 0
+                                self.loadedConfiguration = configuration
+                            }
+                            try cancellation.check()
+                            self.setState(.busy)
+                            let response = try self.send(requestData, timeout: timeout)
+                            if let error = response.error { throw HelperError.remote(error) }
+                            try cancellation.check()
+                            self.setState(.ready)
+                            var fields = response.dict
+                            if fields["backend"] == nil, !self.backend.isEmpty { fields["backend"] = self.backend }
+                            return HelperResponse(dict: fields)
+                        } catch is CancellationError {
+                            if self.isRunning { self.setState(.ready) }
+                            throw CancellationError()
+                        } catch {
+                            self.terminateOnQueue()
+                            self.setState(.failed(error.localizedDescription))
+                            throw error
+                        }
                     }
-                    self.backend = resp.backend ?? ""
-                    self.loadMilliseconds = resp["load_ms"] as? Int ?? 0
-                    self.setState(.ready)
-                    continuation.resume(returning: resp)
-                } catch {
-                    self.terminate()
-                    self.setState(.failed("\(error)"))
-                    continuation.resume(throwing: error)
-                }
-            }
-        }
-    }
-
-    /// 发送请求并等待单行 JSON 响应
-    func request(_ payload: [String: Any], timeout: TimeInterval = 180) async throws -> HelperResponse {
-        cancelIdleTimer()
-        return try await withCheckedThrowingContinuation { continuation in
-            ioQueue.async { [weak self] in
-                guard let self else { continuation.resume(throwing: HelperError.stopped); return }
-                self.lock.lock(); self.activeRequests += 1; self.lock.unlock()
-                self.setState(.busy)
-                defer {
-                    self.lock.lock(); self.activeRequests -= 1; self.lock.unlock()
-                    self.setState(.ready)
+                    self.lock.withLock { self.activeRequests -= 1 }
                     self.scheduleIdleExit()
-                }
-                do {
-                    let resp = try self.send(payload, timeout: timeout)
-                    if let err = resp.error {
-                        continuation.resume(throwing: HelperError.remote(err))
-                    } else {
-                        continuation.resume(returning: resp)
-                    }
-                } catch {
-                    continuation.resume(throwing: error)
+                    continuation.resume(with: result)
                 }
             }
+        } onCancel: {
+            cancellation.cancel()
         }
     }
 
-    /// 立即终止进程（真正释放内存）
+    /// Queued releases cannot interrupt a different feature's in-flight inference.
     func terminate() {
+        ioQueue.async { self.terminateOnQueue() }
+    }
+
+    /// The app's termination callback cannot wait for a long inference or an enqueued cleanup.
+    func shutdownForAppExit() {
+        let child = lock.withLock {
+            shuttingDown = true
+            return process
+        }
+        if let child, child.isRunning { child.terminate() }
+    }
+
+    private func terminateOnQueue(ifIdle generation: UUID? = nil) {
         lock.lock()
-        idleTimer?.cancel()
-        idleTimer = nil
+        if let generation,
+           idleGeneration != generation || activeRequests != 0 || !idleHolds.isEmpty {
+            lock.unlock()
+            return
+        }
+        cancelIdleTimerLocked()
         let p = process
         process = nil
         stdinPipe = nil
         stdoutPipe = nil
         readBuffer.removeAll()
+        loadedConfiguration = nil
+        backend = ""
+        loadMilliseconds = 0
         lock.unlock()
 
+        if generation != nil { AppPaths.log("\(kind.rawValue) idle → exiting to free memory") }
         if let p, p.isRunning {
             // 先礼貌退出，让 Helper 自行释放 llama/ORT 资源
             if let input = p.standardInput as? Pipe {
@@ -168,38 +185,65 @@ final class HelperProcess: @unchecked Sendable {
 
     // MARK: - 空闲倒计时
 
-    private func scheduleIdleExit() {
-        lock.lock()
-        idleTimer?.cancel()
-        guard activeRequests == 0 else { lock.unlock(); return }
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + idleTimeout)
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            let busy = self.activeRequests > 0
-            self.lock.unlock()
-            if busy { return } // 正在执行的任务绝不中断
-            AppPaths.log("\(self.kind.rawValue) idle for \(Int(self.idleTimeout))s → exiting to free memory")
-            self.ioQueue.async { self.terminate() }
+    /// Keeps an already loaded runtime warm while a live session is active.
+    func acquireIdleHold() -> UUID {
+        lock.withLock {
+            let id = UUID()
+            idleHolds.insert(id)
+            cancelIdleTimerLocked()
+            return id
         }
-        idleTimer = timer
-        lock.unlock()
-        timer.resume()
     }
 
-    private func cancelIdleTimer() {
-        lock.lock()
+    func releaseIdleHold(_ id: UUID) {
+        if lock.withLock({ idleHolds.remove(id) != nil }) { scheduleIdleExit() }
+    }
+
+    func setIdleTimeout(_ seconds: TimeInterval) {
+        lock.withLock { idleTimeout = max(10, seconds) }
+        scheduleIdleExit()
+    }
+
+    private func scheduleIdleExit() {
+        lock.withLock {
+            cancelIdleTimerLocked()
+            guard process != nil, activeRequests == 0, idleHolds.isEmpty else { return }
+            let generation = idleGeneration
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + idleTimeout)
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                self.ioQueue.async {
+                    self.terminateOnQueue(ifIdle: generation)
+                }
+            }
+            idleTimer = timer
+            timer.resume()
+        }
+    }
+
+    private func cancelIdleTimerLocked() {
         idleTimer?.cancel()
         idleTimer = nil
-        lock.unlock()
+        idleGeneration = UUID()
     }
 
-    /// 距离自动释放的剩余秒数（供界面展示）
     var remainingIdleSeconds: Int? {
-        lock.lock(); defer { lock.unlock() }
-        guard state == .ready, activeRequests == 0 else { return nil }
-        return Int(idleTimeout)
+        lock.withLock {
+            guard currentState == .ready, activeRequests == 0, idleHolds.isEmpty else { return nil }
+            return Int(idleTimeout)
+        }
+    }
+
+    private final class RequestCancellation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+
+        func cancel() { lock.withLock { cancelled = true } }
+
+        func check() throws {
+            if lock.withLock({ cancelled }) { throw CancellationError() }
+        }
     }
 
     // MARK: - 进程通信
@@ -229,17 +273,18 @@ final class HelperProcess: @unchecked Sendable {
         env["DYLD_FALLBACK_LIBRARY_PATH"] = frameworks
         p.environment = env
 
-        try p.run()
         lock.lock()
+        defer { lock.unlock() }
+        guard !shuttingDown else { throw HelperError.stopped }
+        try p.run()
         process = p
         stdinPipe = inPipe
         stdoutPipe = outPipe
         readBuffer.removeAll()
-        lock.unlock()
         AppPaths.log("\(kind.rawValue) launched pid=\(p.processIdentifier)")
     }
 
-    private func send(_ payload: [String: Any], timeout: TimeInterval = 120) throws -> HelperResponse {
+    private func send(_ payload: Data, timeout: TimeInterval = 120) throws -> HelperResponse {
         lock.lock()
         guard let inHandle = stdinPipe?.fileHandleForWriting,
               let outHandle = stdoutPipe?.fileHandleForReading else {
@@ -248,14 +293,13 @@ final class HelperProcess: @unchecked Sendable {
         }
         lock.unlock()
 
-        let json = try JSONSerialization.data(withJSONObject: payload, options: [])
-        var line = json
+        var line = payload
         line.append(0x0A)
         try inHandle.write(contentsOf: line)
 
         // 读取一行 JSON
         let deadline = Date().addingTimeInterval(timeout)
-        var newline = Data([0x0A])
+        let newline = Data([0x0A])
         while true {
             if let range = readBuffer.range(of: newline) {
                 let lineData = readBuffer.subdata(in: 0..<range.lowerBound)
@@ -266,8 +310,14 @@ final class HelperProcess: @unchecked Sendable {
                 }
                 return HelperResponse(dict: obj)
             }
-            if Date() > deadline {
-                throw HelperError.timeout(Int(timeout))
+            let milliseconds = Int32(max(0, deadline.timeIntervalSinceNow * 1_000))
+            guard milliseconds > 0 else { throw HelperError.timeout(Int(timeout)) }
+            var descriptor = pollfd(fd: outHandle.fileDescriptor, events: Int16(POLLIN), revents: 0)
+            let available = poll(&descriptor, 1, milliseconds)
+            if available == 0 { throw HelperError.timeout(Int(timeout)) }
+            if available < 0 {
+                if errno == EINTR { continue }
+                throw HelperError.crashed(kind.rawValue)
             }
             let chunk = outHandle.availableData
             if chunk.isEmpty {
@@ -279,7 +329,7 @@ final class HelperProcess: @unchecked Sendable {
 
     private func setState(_ new: State) {
         lock.lock()
-        state = new
+        currentState = new
         lock.unlock()
         DispatchQueue.main.async { [weak self] in
             self?.onStateChange?(new)

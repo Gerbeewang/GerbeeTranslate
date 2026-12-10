@@ -23,7 +23,7 @@ final class SelectionOverlayController: NSObject {
     /// 开始框选。`frontmost` 必须在显示本界面之前采集。
     func begin(frontmost: AppContextDetector.Snapshot,
                completion: @escaping (SelectionResult?) -> Void) {
-        guard !isActive else { return }
+        guard !isActive else { completion(nil); return }
         isActive = true
         self.frontmostSnapshot = frontmost
         self.completion = completion
@@ -317,7 +317,7 @@ struct LanguageToolbarView: View {
                 Menu {
                     ForEach(Language.allCases) { lang in
                         Button {
-                            prefs.targetLanguage = lang
+                            prefs.setTarget(lang, byUser: true)
                         } label: {
                             HStack {
                                 Text(lang.displayName)

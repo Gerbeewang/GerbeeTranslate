@@ -4,7 +4,13 @@
 
 A native macOS screenshot translator for Apple Silicon, with local OCR, local language models, and in-place translation overlays.
 
-这是一个 **MIT 许可的早期源码版本**。仓库不包含 `Vendor/` 预编译依赖、模型权重或安装包。截图翻译已使用真实模型和真实软件界面验证；模型下载、文本模式及部分设置仍有待修复或回归的项目，详见 [验证记录与已知问题](Docs/VALIDATION.md)。
+这是一个 **MIT 许可的早期版本**。GitHub Releases 提供 Apple Silicon 的 DMG 安装包。项目使用真实截图和模型验证了截图翻译与实时增量翻译，仍有待修复或回归的项目。 [验证记录与已知问题](Docs/VALIDATION.md)
+
+## 下载与安装
+
+下载 `GerbeeTranslate-1.0.0-arm64.dmg` 后打开镜像，将 `GerbeeTranslate.app` 拖入「应用程序」，然后按下方的首次配置授权、导入模型或配置 API。安装包包含推理运行库，模型权重需单独获取。 [GitHub Releases](https://github.com/Gerbeewang/GerbeeTranslate/releases/latest)
+
+首个公开安装包采用 Ad-hoc 签名，未经 Apple 公证。首次启动时 macOS 可能要求手动确认。请按 Release 附带的 `SHA256SUMS.txt` 核对下载文件，并查看 Apple 的打开说明。 [Apple 支持](https://support.apple.com/zh-cn/102445)
 
 ## 功能与使用
 
@@ -13,10 +19,18 @@ A native macOS screenshot translator for Apple Silicon, with local OCR, local la
 | Option + A | 框选截图 → OCR → 翻译 → 原文位置覆盖 |
 | Option + T | 翻译当前选中文字，不调用 OCR；完整回归尚未完成 |
 | Option + S | 优先读取选中文字，没有选中文字时进入截图；完整回归尚未完成 |
+| Option + Q | 打开独立文本输入框，输入或粘贴多行文字，选择语言和模型后按回车翻译 |
+| Option + W | 开始或停止实时滚动翻译，在当前窗口内框选需要监测的区域 |
 
 截图译文以无边框的局部覆盖显示，画布默认鼠标穿透，可继续操作下方软件。按住 **Option** 显示临时操作工具栏；也可从菜单选择“查看截图译文…”查看、复制完整译文。按 **Esc** 或选择“清除截图译文”关闭覆盖。
 
 滚动、切换窗口或操作源界面时，旧覆盖会移除，以免错位；它不会持续跟踪界面或自动重译。需要翻译新内容时，再按 Option + A。
+
+在 Option + Q 窗口内，Shift + 回车插入换行。「最近记录」保留最近 30 条以内的结果，可从窗口清除。手动输入沿用现有语言和模型配置，并尝试在窗口打开前识别源应用和专业领域。
+
+Option + W 只监测框选时的源窗口。滚动时默认每秒采集，已翻译文字移动到新位置时复用译文，新文字才发给模型。在控制条上可暂停、继续、切换语言或模型、清空缓存和停止。常规设置中可调整监测间隔和全局快捷键。
+
+在截图详情、实时「选择译文」和文本结果中，分段菜单包含复制、查看原文、重译、解释和继续提问。追问窗口可临时切换模型，本次任务结束时会清除临时对话。
 
 ## 从源码构建
 
@@ -55,7 +69,7 @@ bootstrap 下载固定版本的构建工具和推理运行库到 `Vendor/`。依
 
 选择 API 引擎时，OCR 仍在本地执行，识别出的文字或选中文字、翻译提示词会发送到你配置的 API 端点。启用“发送上下文到 API”时，还会附带应用名称、Bundle ID、窗口标题及适用的领域说明、术语等上下文；**当前该开关默认开启**，可在上下文设置中关闭。当前 API 翻译请求不包含截图图片。API Key 存在 macOS Keychain，普通配置文件保存端点、模型名称等设置。
 
-模型、配置、缓存和日志保存在用户的 `~/Library/Application Support/GerbeeTranslate/`。删除 `.app` 不会删除这些数据。运行阶段日志写入 `Logs/gerbee.log`；日志和缓存可能包含模型路径、应用信息或错误详情，分享前请检查。诊断用截图和译文 PNG **默认关闭**，只有显式启用 `diagnostics.captureImages` 才会保存；OCR 处理仍会使用本地临时缓存。
+模型、配置、手动翻译记录、缓存和日志保存在用户的 `~/Library/Application Support/GerbeeTranslate/`。删除 `.app` 不会删除这些数据。运行阶段日志写入 `Logs/gerbee.log`；日志和缓存可能包含模型路径、应用信息或错误详情，分享前请检查。诊断用截图和译文 PNG **默认关闭**，只有显式启用 `diagnostics.captureImages` 才会保存；OCR 处理仍会使用本地临时缓存。
 
 ## 开发与许可
 

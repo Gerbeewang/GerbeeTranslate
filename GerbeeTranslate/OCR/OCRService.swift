@@ -57,6 +57,8 @@ final class OCRService: ObservableObject {
                 let r = try await recognizeWithONNX(image)
                 backendDescription = r.backend
                 return r
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 AppPaths.log("ONNX OCR failed (\(error)), falling back to Apple Vision")
                 let r = try await recognizeWithVision(image)
@@ -113,9 +115,6 @@ final class OCRService: ObservableObject {
             "use_coreml": true,
             "cache_dir": AppPaths.coreMLCache.path,
         ]
-        let loadResp = try await helper.ensureRunning(loadRequest: loadReq)
-        if let b = loadResp.backend, !b.isEmpty { backendDescription = b }
-
         // 2) 写出 RGBA 原始数据供 Helper 读取（避免 base64 开销）
         let (data, width, height, stride) = try rgbaData(from: image)
         let tempURL = AppPaths.ocrTemp.appendingPathComponent("\(UUID().uuidString).rgba")
@@ -128,7 +127,7 @@ final class OCRService: ObservableObject {
             "width": width,
             "height": height,
             "stride": stride,
-        ], timeout: 120)
+        ], loading: loadReq, timeout: 120)
 
         var lines: [OCRLine] = []
         if let raw = resp["lines"] as? [[String: Any]] {

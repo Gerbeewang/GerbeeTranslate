@@ -34,15 +34,18 @@ struct GerbeeTranslateApp: App {
                 Button("翻译选中文字") {
                     Task { await TranslationFlowController.shared.translateSelectedText() }
                 }
-                .keyboardShortcut("t", modifiers: [.option])
                 Button("截图区域翻译") {
                     Task { await TranslationFlowController.shared.translateScreenshot() }
                 }
-                .keyboardShortcut("a", modifiers: [.option])
                 Button("智能翻译") {
                     Task { await TranslationFlowController.shared.smartTranslate() }
                 }
-                .keyboardShortcut("s", modifiers: [.option])
+                Button("打开文本翻译输入框…") {
+                    ManualTranslationWindowController.shared.show()
+                }
+                Button("开始或停止实时翻译") {
+                    Task { await LiveTranslationController.shared.toggle() }
+                }
                 Divider()
                 Button("查看截图译文…") {
                     OverlayWindowController.shared.showDetails()
@@ -52,6 +55,7 @@ struct GerbeeTranslateApp: App {
                 }
                 Divider()
                 Button("释放推理内存") {
+                    LiveTranslationController.shared.stop()
                     OCRService.shared.releaseMemory()
                     LocalLLMService.shared.releaseMemory()
                 }
@@ -88,9 +92,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        LiveTranslationController.shared.stop()
         // 退出时终止 Helper 进程，确保不留孤儿进程
-        OCRService.shared.releaseMemory()
-        LocalLLMService.shared.releaseMemory()
+        OCRService.shared.helper.shutdownForAppExit()
+        LocalLLMService.shared.helper.shutdownForAppExit()
         AppPaths.log("GerbeeTranslate terminated")
     }
 
@@ -116,6 +121,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem(title: "翻译选中文字", action: #selector(translateSelection), keyEquivalent: "t"))
         menu.addItem(NSMenuItem(title: "截图区域翻译", action: #selector(translateScreenshot), keyEquivalent: "a"))
         menu.addItem(NSMenuItem(title: "智能翻译", action: #selector(smartTranslate), keyEquivalent: "s"))
+        menu.addItem(NSMenuItem(title: "打开文本翻译输入框…", action: #selector(showManualTranslation), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "开始或停止实时翻译", action: #selector(toggleLiveTranslation), keyEquivalent: ""))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "查看截图译文…", action: #selector(showScreenshotTranslation), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "清除截图译文", action: #selector(clearScreenshotTranslation), keyEquivalent: ""))
@@ -143,6 +150,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { await TranslationFlowController.shared.smartTranslate() }
     }
 
+    @objc private func showManualTranslation() {
+        ManualTranslationWindowController.shared.show()
+    }
+
+    @objc private func toggleLiveTranslation() {
+        Task { await LiveTranslationController.shared.toggle() }
+    }
+
     @objc private func showScreenshotTranslation() {
         OverlayWindowController.shared.showDetails()
     }
@@ -152,6 +167,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func releaseMemory() {
+        LiveTranslationController.shared.stop()
         OCRService.shared.releaseMemory()
         LocalLLMService.shared.releaseMemory()
     }

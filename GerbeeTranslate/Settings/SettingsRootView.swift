@@ -58,6 +58,8 @@ struct GeneralSettingsView: View {
     @AppStorage("general.launchAtLogin") private var launchAtLogin = false
     @AppStorage("general.showMenuBarIcon") private var showMenuBarIcon = true
     @AppStorage("general.hideDockIcon") private var hideDockIcon = false
+    @AppStorage("live.interval") private var liveInterval = 1.0
+    @State private var shortcutConflict = false
     @StateObject private var shortcuts = ShortcutManager.shared
     @ObservedObject private var textInput = TextSelectionInput.shared
     @ObservedObject private var ocr = OCRService.shared
@@ -78,12 +80,14 @@ struct GeneralSettingsView: View {
             }
 
             Section("全局快捷键") {
-                KeyboardShortcuts.Recorder("翻译选中文字", name: .translateSelection)
-                KeyboardShortcuts.Recorder("截图区域翻译", name: .translateScreenshot)
-                KeyboardShortcuts.Recorder("智能翻译", name: .smartTranslate)
+                shortcutRecorder("翻译选中文字", .translateSelection)
+                shortcutRecorder("截图区域翻译", .translateScreenshot)
+                shortcutRecorder("智能翻译", .smartTranslate)
+                shortcutRecorder("打开文本翻译输入框", .manualTranslation)
+                shortcutRecorder("开始或停止实时翻译", .liveTranslation)
                 Toggle("启用智能模式（优先选中文字，无选中文字时进入截图）",
                        isOn: $shortcuts.smartModeEnabled)
-                Text("默认：Option+T 翻译选中文字 · Option+A 截图翻译 · Option+S 智能模式")
+                Text("默认：Option+T 选中文字 · Option+A 截图 · Option+S 智能 · Option+Q 文本输入 · Option+W 实时翻译")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -126,6 +130,18 @@ struct GeneralSettingsView: View {
                 }
             }
 
+            Section("实时滚动翻译") {
+                Picker("截图监测间隔", selection: $liveInterval) {
+                    Text("0.5 秒").tag(0.5)
+                    Text("1 秒").tag(1.0)
+                    Text("2 秒").tag(2.0)
+                    Text("3 秒").tag(3.0)
+                }
+                Text("只翻译新出现或变化的文字。模型响应较慢时，下一轮会等待当前推理结束。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("默认语言") {
                 Text("源语言默认自动识别。目标语言默认规则：原文为中文 → 英文；原文为非中文 → 简体中文。")
                     .font(.caption)
@@ -145,6 +161,7 @@ struct GeneralSettingsView: View {
                         .foregroundStyle(llm.isReady ? .green : .secondary)
                 }
                 Button("立即释放推理内存") {
+                    LiveTranslationController.shared.stop()
                     ocr.releaseMemory()
                     llm.releaseMemory()
                 }
@@ -161,6 +178,18 @@ struct GeneralSettingsView: View {
         }
         .formStyle(.grouped)
         .padding()
+        .alert("快捷键已被占用", isPresented: $shortcutConflict) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text("GerbeeTranslate 已有其他操作使用这个快捷键，请选择不同的组合。")
+        }
+    }
+
+    private func shortcutRecorder(_ title: String, _ name: KeyboardShortcuts.Name) -> some View {
+        KeyboardShortcuts.Recorder(title, name: name) { shortcut in
+            if !shortcuts.acceptChange(shortcut, for: name) { shortcutConflict = true }
+        }
+        .id(shortcuts.recorderRevision)
     }
 }
 

@@ -35,11 +35,10 @@ final class LocalLLMService: ObservableObject {
     @Published var idleTimeout: Double {
         didSet {
             UserDefaults.standard.set(idleTimeout, forKey: "idle.timeout")
-            helperIdleChanged?(idleTimeout)
+            helper.setIdleTimeout(idleTimeout)
+            OCRService.shared.helper.setIdleTimeout(idleTimeout)
         }
     }
-    var helperIdleChanged: ((Double) -> Void)?
-
     let helper: HelperProcess
 
     private init() {
@@ -62,19 +61,20 @@ final class LocalLLMService: ObservableObject {
     }
 
     /// 生成文本
-    func generate(system: String, user: String) async throws -> String {
-        guard let model = LLMModelRegistry.shared.selectedModel else {
+    func generate(system: String, user: String, modelID: String? = nil) async throws -> String {
+        let registry = LLMModelRegistry.shared
+        let selected = modelID.map { id in registry.models.first { $0.id == id && $0.exists } } ?? registry.selectedModel
+        guard let model = selected else {
             throw NSError(domain: "LocalLLM", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "尚未选择本地模型。请在「设置 → 本地 LLM」中下载或导入 GGUF 模型。"
             ])
         }
-        let loadResp = try await helper.ensureRunning(loadRequest: [
+        let loadRequest: [String: Any] = [
             "cmd": "load",
             "model": model.path,
             "n_ctx": contextLength,
             "n_gpu_layers": gpuLayers,
-        ])
-        if let b = loadResp.backend, !b.isEmpty { backendDescription = b }
+        ]
 
         let resp = try await helper.request([
             "cmd": "generate",
@@ -85,7 +85,7 @@ final class LocalLLMService: ObservableObject {
             "top_p": topP,
             "top_k": topK,
             "disable_thinking": true,
-        ], timeout: 300)
+        ], loading: loadRequest, timeout: 300)
 
         if let b = resp.backend, !b.isEmpty { backendDescription = b }
         lastPromptTokens = resp["prompt_tokens"] as? Int ?? 0
@@ -156,17 +156,15 @@ final class TranslationCoordinator: ObservableObject {
                     target: Language,
                     context: AppContext?,
                     engine: TranslationTask.EngineChoice,
-                    apiConfigID: UUID?) async throws -> Output {
+                    apiConfigID: UUID?,
+                    referenceLines: [String] = [],
+                    localModelID: String? = nil) async throws -> Output {
         guard !lines.isEmpty else {
             return Output(translations: [:], warnings: [], rawModelOutput: "", usedEngine: engine)
         }
 
-        // 是否发送上下文：本地模型始终发送；API 由用户设置决定
-        let includeContext: Bool
-        switch engine {
-        case .local: includeContext = true
-        case .api: includeContext = AppContextDetector.shared.sendContextToAPI
-        }
+        let selection: ModelSelection = engine == .local ? .local(modelID: localModelID) : .api(configID: apiConfigID)
+        let includeContext = shouldIncludeContext(for: selection)
 
         // 在 MainActor 上采集上下文快照
         let promptContext = PromptContext.make(from: context,
@@ -175,25 +173,12 @@ final class TranslationCoordinator: ObservableObject {
                                                      promptContext: promptContext,
                                                      includeContext: includeContext)
         func infer(_ batch: [OCRLine]) async throws -> String {
+            try Task.checkCancellation()
             let user = PromptBuilder.buildUserMessage(lines: batch, target: target,
                 promptContext: promptContext, includeContext: includeContext,
-                maxContextChars: max(maxContextChars, batch.reduce(0) { $0 + $1.text.count }))
-            switch engine {
-            case .local:
-                return try await LocalLLMService.shared.generate(system: system, user: user)
-            case .api:
-                guard let cfg = apiConfigID.flatMap({ APIConfigStore.shared.config(id: $0) })
-                    ?? APIConfigStore.shared.defaultConfig else {
-                    throw NSError(domain: "Translation", code: 1, userInfo: [
-                        NSLocalizedDescriptionKey: "尚未配置 API。请在「设置 → API」中添加配置。"
-                    ])
-                }
-                let prompt = cfg.customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-                let sys = prompt.isEmpty ? system : (prompt + "\n\n" + system)
-                return try await api.translate(
-                    APITranslator.Request(system: sys, user: user,
-                        temperature: cfg.temperature, maxTokens: cfg.maxTokens), config: cfg)
-            }
+                maxContextChars: max(maxContextChars, batch.reduce(0) { $0 + $1.text.count }),
+                referenceLines: includeContext ? referenceLines : [])
+            return try await inferText(system: system, user: user, selection: selection, useTranslationPrompt: true)
         }
         let raw = try await infer(lines)
 
@@ -220,6 +205,40 @@ final class TranslationCoordinator: ObservableObject {
         }
         return Output(translations: translations, warnings: warnings,
                       rawModelOutput: raw, usedEngine: engine)
+    }
+
+    func shouldIncludeContext(for selection: ModelSelection) -> Bool {
+        selection.engine == .local || AppContextDetector.shared.sendContextToAPI
+    }
+
+    func answer(system: String, user: String, selection: ModelSelection) async throws -> String {
+        try await inferText(system: system, user: user, selection: selection, useTranslationPrompt: false)
+    }
+
+    private func inferText(system: String, user: String, selection: ModelSelection,
+                           useTranslationPrompt: Bool) async throws -> String {
+        try Task.checkCancellation()
+        let text: String
+        switch selection {
+        case .local(let modelID):
+            text = try await LocalLLMService.shared.generate(system: system, user: user, modelID: modelID)
+        case .api(let configID):
+            let store = APIConfigStore.shared
+            let config = configID.map { store.config(id: $0) } ?? store.defaultConfig
+            guard let config else {
+                throw NSError(domain: "Translation", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "未找到所选 API。请在「设置 → API」中添加配置。"
+                ])
+            }
+            let prompt = config.customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sys = useTranslationPrompt && !prompt.isEmpty ? prompt + "\n\n" + system : system
+            text = try await api.translate(
+                APITranslator.Request(system: sys, user: user,
+                                      temperature: config.temperature, maxTokens: config.maxTokens), config: config)
+        }
+        try Task.checkCancellation()
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw APITranslator.APIError.empty }
+        return text
     }
 
     /// 测试 API 连接

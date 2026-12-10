@@ -35,7 +35,7 @@ enum PromptBuilder {
 
     /// 默认系统提示词（用户可在设置中修改）
     static let defaultSystemPrompt = """
-    You are a professional translation engine for software screenshots.
+    You are a professional translation engine for software and documents.
 
     RULES:
     - Translate every item's "text" into the target language.
@@ -61,7 +61,8 @@ enum PromptBuilder {
                                  target: Language,
                                  promptContext: PromptContext,
                                  includeContext: Bool,
-                                 maxContextChars: Int) -> String {
+                                 maxContextChars: Int,
+                                 referenceLines: [String] = []) -> String {
         var payload: [String: Any] = [:]
 
         // 应用上下文
@@ -106,6 +107,16 @@ enum PromptBuilder {
             budget -= text.count
         }
         payload["ocr_context"] = ["blocks": blocks]
+        if !referenceLines.isEmpty {
+            var remaining = 800
+            payload["reference_only"] = referenceLines.prefix(8).compactMap { line -> String? in
+                guard remaining > 0 else { return nil }
+                let excerpt = String(line.prefix(min(remaining, 240)))
+                remaining -= excerpt.count
+                return excerpt.isEmpty ? nil : excerpt
+            }
+            payload["reference_rule"] = "Use reference_only for continuity. Never translate it or return IDs for it. Return only the requested ocr_context.blocks."
+        }
 
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys]

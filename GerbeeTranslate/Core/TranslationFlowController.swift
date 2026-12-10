@@ -67,15 +67,16 @@ final class TranslationFlowController: ObservableObject {
             sourceText: selection.text
         )
         let sequence = TranslationDispatcher.shared.nextSequence()
+        let selectionModel = ModelSelection.current()
 
         statusText = "正在翻译…"
         TextTranslationWindowController.shared.showLoading(near: selection.selectionRect, message: "正在翻译…")
 
         do {
             let result = try await TranslationDispatcher.shared.translateText(
-                selection, target: target, engine: prefs.engine,
-                apiConfigID: APIConfigStore.shared.defaultConfig?.id,
-                context: context, sequence: sequence
+                selection, target: target, engine: selectionModel.engine,
+                apiConfigID: selectionModel.apiConfigID,
+                context: context, sequence: sequence, localModelID: selectionModel.localModelID
             )
             // 丢弃过期结果，防止任务错位
             guard TranslationDispatcher.shared.isCurrent(sequence) else {
@@ -85,7 +86,7 @@ final class TranslationFlowController: ObservableObject {
             let autoClose = AppearanceStore.shared.style.autoCloseSeconds
             TextTranslationWindowController.shared.show(
                 result: result, near: selection.selectionRect,
-                target: target, autoCloseSeconds: autoClose
+                target: target, autoCloseSeconds: autoClose, context: context, selection: selectionModel
             )
             lastSummary = "文本翻译完成（\(result.original.count) 字）"
         } catch {
@@ -223,9 +224,10 @@ final class TranslationFlowController: ObservableObject {
             sourceText: allText
         )
         let sequence = TranslationDispatcher.shared.nextSequence()
+        let selectionModel = ModelSelection.current()
 
         stage = "翻译开始"
-        logStage("翻译开始 lines=\(lines.count) target=\(target) engine=\(prefs.engine)")
+        logStage("翻译开始 lines=\(lines.count) target=\(target) engine=\(selectionModel.engine)")
         statusText = "正在翻译…"
         OverlayWindowController.shared.showLoading(image: image, screenRect: sel.rect,
                                                    scale: sel.scale, message: "正在翻译 \(lines.count) 段文字…", ownerPID: frontmost.pid)
@@ -233,9 +235,9 @@ final class TranslationFlowController: ObservableObject {
 
         do {
             let result = try await TranslationDispatcher.shared.translateScreenshot(
-                lines: lines, target: target, engine: prefs.engine,
-                apiConfigID: APIConfigStore.shared.defaultConfig?.id,
-                context: context, sequence: sequence
+                lines: lines, target: target, engine: selectionModel.engine,
+                apiConfigID: selectionModel.apiConfigID,
+                context: context, sequence: sequence, localModelID: selectionModel.localModelID
             )
             stage = "翻译完成"
             logStage("翻译完成 translations=\(result.translations.count) ids=\(result.translations.keys.sorted()) warnings=\(result.warnings)")
@@ -256,7 +258,8 @@ final class TranslationFlowController: ObservableObject {
             statusText = "正在渲染译文…"
             try renderOverlay(image: image, lines: result.lines, translations: result.translations,
                           screenRect: sel.rect, scale: sel.scale, target: target,
-                          warnings: result.warnings, trace: trace, ownerPID: frontmost.pid)
+                          warnings: result.warnings, trace: trace, ownerPID: frontmost.pid,
+                          context: context, selection: selectionModel)
             stage = "渲染调用返回"
             logStage(stage)
             lastSummary = "截图翻译完成（\(lines.count) 段）"
@@ -300,7 +303,8 @@ final class TranslationFlowController: ObservableObject {
 
     private func renderOverlay(image: CGImage, lines: [OCRLine], translations: [Int: String],
                               screenRect: CGRect, scale: CGFloat, target: Language,
-                              warnings: [String], trace: String, ownerPID: pid_t) throws {
+                              warnings: [String], trace: String, ownerPID: pid_t,
+                              context: AppContext?, selection: ModelSelection) throws {
         let renderStarted = ContinuousClock.now
         var style = AppearanceStore.shared.style
         style.isRTL = target.isRTL
@@ -326,10 +330,19 @@ final class TranslationFlowController: ObservableObject {
             do { try png.write(to: AppPaths.logs.appendingPathComponent("overlay-\(trace).png")) }
             catch { AppPaths.log("保存译文诊断图失败：\(error)") }
         }
+        let followUpSession = TranslationFollowUpSession(lines: lines, translations: translations,
+                                                           target: target, context: context, selection: selection)
+        followUpSession.onTranslationChanged = { [weak followUpSession] _, _ in
+            guard let session = followUpSession,
+                  let revised = OverlayRenderer.composite(base: base, lines: lines,
+                                                        translations: session.translations, style: style) else { return }
+            OverlayWindowController.shared.replaceImage(revised.image, scale: scale)
+        }
         OverlayWindowController.shared.show(
             image: comp.image, lines: lines, translations: translations,
             hitRegions: comp.hitRegions, screenRect: screenRect, scale: scale,
-            style: style, statusText: nil, warnings: warnings, ownerPID: ownerPID
+            style: style, statusText: nil, warnings: warnings, ownerPID: ownerPID,
+            followUpSession: followUpSession
         )
         AppPaths.log("[截图 \(trace)] 渲染完成 windowRect=\(screenRect) elapsed=\(renderStarted.duration(to: .now))")
     }
@@ -352,21 +365,7 @@ final class TranslationFlowController: ObservableObject {
             if let rect = selectionRect, rect.width > 1, rect.height > 1 {
                 return detector.resolveContext(selection: rect, frontmost: frontmost)
             }
-            // 文本模式无选区坐标：使用前台应用
-            if !frontmost.bundleID.isEmpty, !frontmost.isSelf {
-                var ctx = detector.resolveContext(selection: .zero, frontmost: frontmost)
-                if ctx.bundleID.isEmpty {
-                    let profile = AppProfileStore.shared.profile(forBundleID: frontmost.bundleID)
-                    ctx = AppContext(appName: frontmost.appName, bundleID: frontmost.bundleID,
-                                     pid: frontmost.pid, windowTitle: nil, windowBounds: nil,
-                                     profileID: profile?.id,
-                                     domain: detector.detectDomain ? profile?.domain : nil,
-                                     coverage: 1, allWindows: [])
-                    detector.lastContext = ctx
-                }
-                return ctx
-            }
-            return nil
+            return detector.context(for: frontmost)
         }
     }
 

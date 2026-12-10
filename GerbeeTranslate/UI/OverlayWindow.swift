@@ -22,14 +22,31 @@ final class OverlayWindowController: NSObject {
     private var warnings: [String] = []
     private var sourcePID: pid_t = 0
     private var anchor = CGRect.zero
+    private var followUpSession: TranslationFollowUpSession?
 
     func show(image: CGImage, lines: [OCRLine], translations: [Int: String],
               hitRegions: [Int: CGRect], screenRect: CGRect, scale: CGFloat,
-              style: OverlayStyle, statusText: String?, warnings: [String], ownerPID: pid_t) {
+              style: OverlayStyle, statusText: String?, warnings: [String], ownerPID: pid_t,
+              followUpSession: TranslationFollowUpSession? = nil) {
         close(reason: "replace-with-result")
         self.lines = lines
         self.translations = translations
         self.warnings = warnings
+        let session = followUpSession ?? TranslationFollowUpSession(
+            lines: lines, translations: translations, target: ToolbarPreferences.shared.targetLanguage,
+            context: nil, selection: .current())
+        self.followUpSession = session
+        let onChanged = session.onTranslationChanged
+        session.onTranslationChanged = { [weak self] id, text in
+            self?.translations[id] = text
+            onChanged?(id, text)
+        }
+        let onInteraction = session.onInteraction
+        session.onInteraction = { [weak self] in
+            self?.autoCloseTimer?.invalidate()
+            self?.autoCloseTimer = nil
+            onInteraction?()
+        }
         sourcePID = ownerPID
         let size = CGSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)
         // 全局截图坐标的原点是主显示器左上角，不能使用所有屏幕的最高 maxY。
@@ -57,6 +74,15 @@ final class OverlayWindowController: NSObject {
         }
     }
 
+    /// Recompose from the task's original capture without ending its follow-up conversation.
+    func replaceImage(_ image: CGImage, scale: CGFloat) {
+        guard let panel else { return }
+        let size = CGSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)
+        panel.contentView = OverlayHostingView(rootView:
+            Image(decorative: image, scale: scale)
+                .frame(width: size.width, height: size.height).allowsHitTesting(false))
+    }
+
     /// 加载时只显示短暂状态，不用截图冻结原软件的整个选区。
     func showLoading(image: CGImage, screenRect: CGRect, scale: CGFloat, message: String, ownerPID: pid_t) {
         close(reason: "replace-loading-stage")
@@ -82,7 +108,8 @@ final class OverlayWindowController: NSObject {
 
     /// 只在用户主动要求时出现完整译文面板；长内容可以滚动，不依赖原截图高度。
     func showDetails() {
-        guard !translations.isEmpty else { return }
+        guard !translations.isEmpty, let session = followUpSession else { return }
+        session.onInteraction?()
         optionTask?.cancel()
         actionsPanel?.orderOut(nil)
         if let existing = detailsPanel { existing.makeKeyAndOrderFront(nil); return }
@@ -90,7 +117,7 @@ final class OverlayWindowController: NSObject {
         let p = makePanel(frame: frame, acceptsInput: true)
         p.allowsKey = true
         p.contentView = OverlayHostingView(rootView: OverlayDetailsView(
-            lines: lines, translations: translations, warnings: warnings,
+            session: session, warnings: warnings,
             onClose: { [weak self] in self?.closeDetails() }))
         p.onClose = { [weak self] in self?.closeDetails() }
         detailsPanel = p
@@ -200,6 +227,8 @@ final class OverlayWindowController: NSObject {
 
     private func observe(_ event: NSEvent, local: Bool) {
         guard panel != nil else { return }
+        // The task owns its chat panel too. Typing/Esc there must not invalidate the source task.
+        if local && TranslationFollowUpWindowController.shared.owns(window: event.window) { return }
         if event.type == .flagsChanged {
             optionTask?.cancel()
             let flags = event.modifierFlags.intersection([.option, .command, .control, .shift])
@@ -229,11 +258,13 @@ final class OverlayWindowController: NSObject {
         let inUtility: Bool
         if local {
             inUtility = event.window === actionsPanel || event.window === detailsPanel
+                || TranslationFollowUpWindowController.shared.owns(window: event.window)
         } else if event.type == .keyDown {
             inUtility = false
         } else {
             let point = NSEvent.mouseLocation
             inUtility = [actionsPanel, detailsPanel].contains { $0?.isVisible == true && $0!.frame.contains(point) }
+                || TranslationFollowUpWindowController.shared.contains(point: point)
         }
         if event.type == .keyDown {
             optionTask?.cancel()
@@ -269,6 +300,8 @@ final class OverlayWindowController: NSObject {
         menuTracking = false
         for window in [detailsPanel, actionsPanel, panel] { window?.orderOut(nil); window?.close() }
         detailsPanel = nil; actionsPanel = nil; panel = nil
+        followUpSession?.end()
+        followUpSession = nil
         lines = []; translations = [:]; warnings = []
     }
 
@@ -315,11 +348,9 @@ private struct OverlayActionsView: View {
 }
 
 private struct OverlayDetailsView: View {
-    let lines: [OCRLine]
-    let translations: [Int: String]
+    @ObservedObject var session: TranslationFollowUpSession
     let warnings: [String]
     let onClose: () -> Void
-    @State private var copiedID: Int?
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -329,19 +360,8 @@ private struct OverlayDetailsView: View {
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    ForEach(lines.sorted { $0.id < $1.id }) { line in
-                        if let text = translations[line.id] {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(text).textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                Button(copiedID == line.id ? "已复制" : "复制此段") {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(text, forType: .string)
-                                    copiedID = line.id
-                                }
-                            }
-                        }
+                    ForEach(session.lines.sorted { $0.id < $1.id }) { line in
+                        TranslationResultBlockView(session: session, blockID: line.id)
                     }
                     ForEach(warnings, id: \.self) { Text($0).font(.caption).foregroundStyle(.secondary) }
                 }

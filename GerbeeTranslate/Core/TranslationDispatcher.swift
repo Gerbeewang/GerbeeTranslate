@@ -76,7 +76,8 @@ final class TranslationDispatcher: ObservableObject {
                        engine: TranslationTask.EngineChoice,
                        apiConfigID: UUID?,
                        context: AppContext?,
-                       sequence: Int) async throws -> TextResult {
+                       sequence: Int,
+                       localModelID: String? = nil) async throws -> TextResult {
         let text = selection.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
             throw TextSelectionInput.FetchError.noSelection
@@ -86,7 +87,7 @@ final class TranslationDispatcher: ObservableObject {
         let line = OCRLine(id: 1, text: text, confidence: 1, quad: [])
         let output = try await TranslationCoordinator.shared.translate(
             lines: [line], target: target, context: context,
-            engine: engine, apiConfigID: apiConfigID
+            engine: engine, apiConfigID: apiConfigID, localModelID: localModelID
         )
         let translation = output.translations[1] ?? text
         var warnings = output.warnings
@@ -119,10 +120,13 @@ final class TranslationDispatcher: ObservableObject {
                              engine: TranslationTask.EngineChoice,
                              apiConfigID: UUID?,
                              context: AppContext?,
-                             sequence: Int) async throws -> ScreenshotResult {
+                             sequence: Int,
+                             referenceLines: [String] = [],
+                             localModelID: String? = nil) async throws -> ScreenshotResult {
         let output = try await TranslationCoordinator.shared.translate(
             lines: lines, target: target, context: context,
-            engine: engine, apiConfigID: apiConfigID
+            engine: engine, apiConfigID: apiConfigID,
+            referenceLines: referenceLines, localModelID: localModelID
         )
         return ScreenshotResult(lines: lines, translations: output.translations,
                                 warnings: output.warnings,

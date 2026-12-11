@@ -48,15 +48,22 @@ private final class CoffeeSupportPanel: NSPanel {
     override var canBecomeMain: Bool { true }
 }
 
-private struct CoffeeSupportView: View {
-    let close: () -> Void
+struct CoffeeSupportView: View {
+    var close: (() -> Void)? = nil
 
     var body: some View {
         VStack(spacing: 0) {
             ScrollView {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 20) { codes }
-                    VStack(spacing: 20) { codes }
+                VStack(spacing: 16) {
+                    if close == nil {
+                        Text("请作者喝杯咖啡")
+                            .font(.title2.weight(.semibold))
+                            .accessibilityAddTraits(.isHeader)
+                    }
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 20) { codes }
+                        VStack(spacing: 20) { codes }
+                    }
                 }
                 .padding(18)
                 .frame(maxWidth: .infinity)
@@ -67,7 +74,9 @@ private struct CoffeeSupportView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button("关闭", action: close).keyboardShortcut(.cancelAction)
+                if let close {
+                    Button("关闭", action: close).keyboardShortcut(.cancelAction)
+                }
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 10)

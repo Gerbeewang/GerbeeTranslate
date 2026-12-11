@@ -41,8 +41,8 @@ targets:
         CFBundleName: GerbeeTranslate
         CFBundleDisplayName: GerbeeTranslate
         CFBundleIdentifier: com.gerbee.GerbeeTranslate
-        CFBundleShortVersionString: "1.1.0"
-        CFBundleVersion: "2"
+        CFBundleShortVersionString: "1.1.1"
+        CFBundleVersion: "3"
         CFBundlePackageType: APPL
         CFBundleExecutable: GerbeeTranslate
         CFBundleIconFile: AppIcon
@@ -104,8 +104,8 @@ targets:
       properties:
         CFBundleIdentifier: com.gerbee.GerbeeTranslate.OCRHelper
         CFBundleName: OCRHelper
-        CFBundleShortVersionString: "1.1.0"
-        CFBundleVersion: "2"
+        CFBundleShortVersionString: "1.1.1"
+        CFBundleVersion: "3"
         LSMinimumSystemVersion: "15.0"
         LSUIElement: true
     settings:
@@ -137,8 +137,8 @@ targets:
       properties:
         CFBundleIdentifier: com.gerbee.GerbeeTranslate.LLMHelper
         CFBundleName: LLMHelper
-        CFBundleShortVersionString: "1.1.0"
-        CFBundleVersion: "2"
+        CFBundleShortVersionString: "1.1.1"
+        CFBundleVersion: "3"
         LSMinimumSystemVersion: "15.0"
         LSUIElement: true
     settings:

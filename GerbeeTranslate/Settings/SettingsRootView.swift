@@ -11,6 +11,7 @@ struct SettingsRootView: View {
         case api = "API"
         case appearance = "外观"
         case context = "智能上下文"
+        case coffeeSupport = "请作者喝杯咖啡"
 
         var id: String { rawValue }
 
@@ -22,6 +23,7 @@ struct SettingsRootView: View {
             case .api: return "network"
             case .appearance: return "paintbrush"
             case .context: return "app.badge"
+            case .coffeeSupport: return "cup.and.saucer"
             }
         }
     }
@@ -44,6 +46,7 @@ struct SettingsRootView: View {
                 case .api: APISettingsView()
                 case .appearance: AppearanceSettingsView()
                 case .context: ContextSettingsView()
+                case .coffeeSupport: CoffeeSupportView()
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

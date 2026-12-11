@@ -8,7 +8,7 @@ A native macOS screenshot translator for Apple Silicon, with local OCR, local la
 
 ## 下载与安装
 
-下载最新版 `GerbeeTranslate-1.1.0-arm64.dmg` 后打开镜像，将 `GerbeeTranslate.app` 拖入「应用程序」，然后按下方的首次配置授权、导入模型或配置 API。安装包包含推理运行库，模型权重需单独获取。 [最新版](https://github.com/Gerbeewang/GerbeeTranslate/releases/latest) · [发布记录](https://github.com/Gerbeewang/GerbeeTranslate/releases)
+下载最新版 `GerbeeTranslate-1.1.1-arm64.dmg` 后打开镜像，将 `GerbeeTranslate.app` 拖入「应用程序」，然后按下方的首次配置授权、导入模型或配置 API。安装包包含推理运行库，模型权重需单独获取。 [最新版](https://github.com/Gerbeewang/GerbeeTranslate/releases/latest) · [发布记录](https://github.com/Gerbeewang/GerbeeTranslate/releases)
 
 公开安装包采用 Ad-hoc 签名，未经 Apple 公证。首次启动时 macOS 可能要求手动确认。请按 Release 附带的 `SHA256SUMS.txt` 核对下载文件，并查看 Apple 的打开说明。 [Apple 支持](https://support.apple.com/zh-cn/102445)
 
@@ -45,7 +45,7 @@ AI 对话可以随时打开。输入例如「目标在项目管理里是什么�
 ```bash
 bash Scripts/bootstrap_dependencies.sh
 SIGN_MODE=adhoc bash Scripts/build_all.sh
-open build/GerbeeTranslate-1.1.0.dmg
+open build/GerbeeTranslate-1.1.1.dmg
 ```
 
 在打开的 DMG 中，把 `GerbeeTranslate.app` 拖入“应用程序”，然后启动。**构建不会自动安装**；脚本生成 DMG 后会清理中间 `.app`，请通过 DMG 安装。
@@ -77,7 +77,7 @@ bootstrap 下载固定版本的构建工具和推理运行库到 `Vendor/`。依
 
 ## 开发与许可
 
-如果 GerbeeTranslate 对你有帮助，可以在 App 菜单中打开「请作者喝杯咖啡」，查看微信支付和支付宝收款码。
+如果 GerbeeTranslate 对你有帮助，可以在设置侧栏「智能上下文」下方打开「请作者喝杯咖啡」，查看微信支付和支付宝收款码。App 菜单也提供这个入口。
 
 - [开发指南](Docs/DEVELOPMENT.md)：架构、构建检查和已踩过的技术问题。
 - [依赖说明](Docs/DEPENDENCIES.md)：固定版本与下载校验。

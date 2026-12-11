@@ -80,16 +80,17 @@ struct GeneralSettingsView: View {
             }
 
             Section("全局快捷键") {
-                shortcutRecorder("翻译选中文字", .translateSelection)
-                shortcutRecorder("截图区域翻译", .translateScreenshot)
-                shortcutRecorder("智能翻译", .smartTranslate)
-                shortcutRecorder("打开文本翻译输入框", .manualTranslation)
-                shortcutRecorder("开始或停止实时翻译", .liveTranslation)
-                Toggle("启用智能模式（优先选中文字，无选中文字时进入截图）",
-                       isOn: $shortcuts.smartModeEnabled)
-                Text("默认：Option+T 选中文字 · Option+A 截图 · Option+S 智能 · Option+Q 文本输入 · Option+W 实时翻译")
+                ForEach(ShortcutManager.bindings, id: \.name) { binding in
+                    shortcutRecorder(binding.title, binding.name)
+                }
+                Text("默认使用 Control + Shift + Command 加字母。可为每项单独设置快捷键。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if !shortcuts.unavailableDefaults.isEmpty {
+                    Text("默认快捷键已被占用：\(shortcuts.unavailableDefaults.joined(separator: "、"))。请在上方选用其他组合。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
             }
 
             Section("文本翻译") {
@@ -181,7 +182,7 @@ struct GeneralSettingsView: View {
         .alert("快捷键已被占用", isPresented: $shortcutConflict) {
             Button("好", role: .cancel) {}
         } message: {
-            Text("GerbeeTranslate 已有其他操作使用这个快捷键，请选择不同的组合。")
+            Text("系统或应用正在使用这个快捷键。原有设置已保留，请选择不同的组合。")
         }
     }
 

@@ -51,7 +51,7 @@ final class TranslationFlowController: ObservableObject {
             TextTranslationWindowController.shared.showError(
                 error.localizedDescription,
                 near: nil,
-                hint: "如果要翻译图片或视频中的文字，请使用截图 OCR 模式（Option + A）。"
+                hint: "如果要翻译图片或视频中的文字，请使用「截图区域翻译」。"
             )
             lastSummary = "文本模式失败：\(error.localizedDescription)"
             return
@@ -276,27 +276,6 @@ final class TranslationFlowController: ObservableObject {
             lastSummary = "翻译失败：\(error.localizedDescription)"
         }
         statusText = ""
-    }
-
-    // MARK: - 智能模式
-
-    /// 智能模式：优先尝试选中文字，失败则进入截图框选
-    func smartTranslate() async {
-        guard !isBusy else { return }
-        let frontmost = AppContextDetector.shared.captureFrontmostApp()
-        TextSelectionInput.shared.refreshPermission()
-
-        if TextSelectionInput.shared.hasAccessibilityPermission {
-            // 先探测是否有选中文字（不显示任何窗口）
-            if let sel = try? await TextSelectionInput.shared.fetchSelection(frontmost: frontmost),
-               !sel.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                AppPaths.log("smart mode: text found → text mode")
-                await translateSelectedText()
-                return
-            }
-        }
-        AppPaths.log("smart mode: no selectable text → screenshot mode")
-        await translateScreenshot()
     }
 
     // MARK: - 渲染

@@ -1,69 +1,54 @@
 import SwiftUI
-import AppKit
 import KeyboardShortcuts
+import Carbon.HIToolbox
 
-/// 全局快捷键名称
 extension KeyboardShortcuts.Name {
-    /// 翻译当前选中文字（默认 Option + T）
     static let translateSelection = Self("translateSelection")
-    /// 截图区域翻译（默认 Option + A）
     static let translateScreenshot = Self("translateScreenshot")
-    /// 智能模式（默认 Option + S）
-    static let smartTranslate = Self("smartTranslate")
     static let manualTranslation = Self("manualTranslation")
     static let liveTranslation = Self("liveTranslation")
+    static let openChat = Self("openChat")
 }
 
-/// 快捷键管理器
 @MainActor
 final class ShortcutManager: ObservableObject {
     static let shared = ShortcutManager()
-    private let names: [KeyboardShortcuts.Name] = [
-        .translateSelection, .translateScreenshot, .smartTranslate, .manualTranslation, .liveTranslation,
+
+    struct Binding {
+        let name: KeyboardShortcuts.Name
+        let title: String
+        let key: KeyboardShortcuts.Key
+        let oldKey: KeyboardShortcuts.Key?
+    }
+
+    static let bindings: [Binding] = [
+        Binding(name: .translateSelection, title: "翻译选中文字", key: .e, oldKey: .t),
+        Binding(name: .translateScreenshot, title: "截图区域翻译", key: .a, oldKey: .a),
+        Binding(name: .manualTranslation, title: "打开文本翻译输入框", key: .i, oldKey: .q),
+        Binding(name: .liveTranslation, title: "开始或停止实时翻译", key: .l, oldKey: .w),
+        Binding(name: .openChat, title: "打开 AI 对话", key: .j, oldKey: nil),
     ]
+    private static let modifiers: NSEvent.ModifierFlags = [.control, .shift, .command]
+    private static let unavailableKey = "shortcut.unavailableDefaults"
+
     private var accepted: [KeyboardShortcuts.Name: KeyboardShortcuts.Shortcut] = [:]
     @Published private(set) var recorderRevision = 0
-
-    /// 是否启用智能模式快捷键
-    @Published var smartModeEnabled: Bool {
-        didSet { UserDefaults.standard.set(smartModeEnabled, forKey: "shortcut.smartMode") }
+    @Published private(set) var unavailableDefaults: [String] {
+        didSet { UserDefaults.standard.set(unavailableDefaults, forKey: Self.unavailableKey) }
     }
 
     private init() {
-        smartModeEnabled = UserDefaults.standard.object(forKey: "shortcut.smartMode") as? Bool ?? true
-        setup()
-    }
-
-    private func setup() {
-        // 注册默认值（仅当用户未设置时）
-        if KeyboardShortcuts.getShortcut(for: .translateSelection) == nil {
-            KeyboardShortcuts.setShortcut(.init(.t, modifiers: .option), for: .translateSelection)
+        unavailableDefaults = UserDefaults.standard.stringArray(forKey: Self.unavailableKey) ?? []
+        migrateDefaults()
+        for binding in Self.bindings {
+            accepted[binding.name] = KeyboardShortcuts.getShortcut(for: binding.name)
         }
-        if KeyboardShortcuts.getShortcut(for: .translateScreenshot) == nil {
-            KeyboardShortcuts.setShortcut(.init(.a, modifiers: .option), for: .translateScreenshot)
-        }
-        if KeyboardShortcuts.getShortcut(for: .smartTranslate) == nil {
-            KeyboardShortcuts.setShortcut(.init(.s, modifiers: .option), for: .smartTranslate)
-        }
-        registerDefault(.init(.q, modifiers: .option), for: .manualTranslation)
-        registerDefault(.init(.w, modifiers: .option), for: .liveTranslation)
-        for name in names { accepted[name] = KeyboardShortcuts.getShortcut(for: name) }
 
         KeyboardShortcuts.onKeyUp(for: .translateSelection) {
-            Task { @MainActor in
-                await TranslationFlowController.shared.translateSelectedText()
-            }
+            Task { @MainActor in await TranslationFlowController.shared.translateSelectedText() }
         }
         KeyboardShortcuts.onKeyUp(for: .translateScreenshot) {
-            Task { @MainActor in
-                await TranslationFlowController.shared.translateScreenshot()
-            }
-        }
-        KeyboardShortcuts.onKeyUp(for: .smartTranslate) {
-            Task { @MainActor in
-                guard ShortcutManager.shared.smartModeEnabled else { return }
-                await TranslationFlowController.shared.smartTranslate()
-            }
+            Task { @MainActor in await TranslationFlowController.shared.translateScreenshot() }
         }
         KeyboardShortcuts.onKeyUp(for: .manualTranslation) {
             Task { @MainActor in ManualTranslationWindowController.shared.show() }
@@ -71,28 +56,100 @@ final class ShortcutManager: ObservableObject {
         KeyboardShortcuts.onKeyUp(for: .liveTranslation) {
             Task { @MainActor in await LiveTranslationController.shared.toggle() }
         }
+        KeyboardShortcuts.onKeyUp(for: .openChat) {
+            Task { @MainActor in ChatWindowController.shared.show() }
+        }
     }
 
-    private func registerDefault(_ shortcut: KeyboardShortcuts.Shortcut, for name: KeyboardShortcuts.Name) {
-        let key = "shortcut.initialized.\(name.rawValue)"
-        guard !UserDefaults.standard.bool(forKey: key) else { return }
-        if KeyboardShortcuts.getShortcut(for: name) == nil, !isInUse(shortcut, excluding: name) {
-            KeyboardShortcuts.setShortcut(shortcut, for: name)
+    /// Replace the old Option-only defaults once. Keep user-chosen keys and cleared fields.
+    private func migrateDefaults() {
+        let defaults = UserDefaults.standard
+        let versionKey = "shortcut.defaultLayoutVersion"
+        guard defaults.integer(forKey: versionKey) < 2 else { return }
+
+        KeyboardShortcuts.setShortcut(nil, for: .init("smartTranslate"))
+        defaults.removeObject(forKey: "shortcut.smartMode")
+        let hadPreviousLayout = defaults.bool(forKey: "shortcut.initialized.manualTranslation")
+            || defaults.bool(forKey: "shortcut.initialized.liveTranslation")
+        for binding in Self.bindings {
+            let old = KeyboardShortcuts.getShortcut(for: binding.name)
+            if let old {
+                guard let oldKey = binding.oldKey, old == .init(oldKey, modifiers: .option) else { continue }
+                KeyboardShortcuts.setShortcut(nil, for: binding.name)
+            } else if binding.oldKey != nil && hadPreviousLayout {
+                continue
+            }
+
+            let proposed = KeyboardShortcuts.Shortcut(binding.key, modifiers: Self.modifiers)
+            if owner(of: proposed, excluding: binding.name) == nil && Self.canRegister(proposed) {
+                KeyboardShortcuts.setShortcut(proposed, for: binding.name)
+            } else {
+                unavailableDefaults.append(binding.title)
+                AppPaths.log("shortcut unavailable action=\(binding.name.rawValue)")
+            }
         }
-        UserDefaults.standard.set(true, forKey: key)
+        defaults.set(2, forKey: versionKey)
     }
 
     func acceptChange(_ shortcut: KeyboardShortcuts.Shortcut?, for name: KeyboardShortcuts.Name) -> Bool {
-        if let shortcut, isInUse(shortcut, excluding: name) {
-            KeyboardShortcuts.setShortcut(accepted[name], for: name)
+        let previous = accepted[name]
+        guard let shortcut else {
+            accepted[name] = nil
+            removeUnavailable(for: name)
+            return true
+        }
+        if shortcut == previous { return true }
+
+        // The recorder has already stored the new key. Undo it before testing availability.
+        let existingOwner = owner(of: shortcut, excluding: name)
+        KeyboardShortcuts.setShortcut(nil, for: name)
+        if let existingOwner {
+            // Removing the temporary duplicate also unregisters the other action's Carbon key.
+            KeyboardShortcuts.setShortcut(shortcut, for: existingOwner)
+        }
+        guard existingOwner == nil, Self.canRegister(shortcut) else {
+            KeyboardShortcuts.setShortcut(previous, for: name)
             recorderRevision += 1
             return false
         }
+        KeyboardShortcuts.setShortcut(shortcut, for: name)
         accepted[name] = shortcut
+        removeUnavailable(for: name)
         return true
     }
 
-    private func isInUse(_ shortcut: KeyboardShortcuts.Shortcut, excluding name: KeyboardShortcuts.Name) -> Bool {
-        names.contains { $0 != name && KeyboardShortcuts.getShortcut(for: $0) == shortcut }
+    private func owner(of shortcut: KeyboardShortcuts.Shortcut,
+                       excluding name: KeyboardShortcuts.Name) -> KeyboardShortcuts.Name? {
+        Self.bindings.map(\.name).first { $0 != name && KeyboardShortcuts.getShortcut(for: $0) == shortcut }
+    }
+
+    private func removeUnavailable(for name: KeyboardShortcuts.Name) {
+        guard let title = Self.bindings.first(where: { $0.name == name })?.title else { return }
+        unavailableDefaults.removeAll { $0 == title }
+    }
+
+    /// Probe the running system, then immediately release the temporary registration.
+    /// The recorder also checks system shortcuts and this app's menu equivalents.
+    private static func canRegister(_ shortcut: KeyboardShortcuts.Shortcut) -> Bool {
+        var systemHotKeys: Unmanaged<CFArray>?
+        if CopySymbolicHotKeys(&systemHotKeys) == noErr,
+           let entries = systemHotKeys?.takeRetainedValue() as? [[String: Any]],
+           entries.contains(where: { entry in
+               guard entry[kHISymbolicHotKeyEnabled] as? Bool == true,
+                     let key = entry[kHISymbolicHotKeyCode] as? Int,
+                     let flags = entry[kHISymbolicHotKeyModifiers] as? Int else { return false }
+               return shortcut == .init(carbonKeyCode: key, carbonModifiers: flags)
+           }) {
+            return false
+        }
+        var token: EventHotKeyRef?
+        let result = RegisterEventHotKey(
+            UInt32(shortcut.carbonKeyCode), UInt32(shortcut.carbonModifiers),
+            EventHotKeyID(signature: 0x47544245, id: 1),
+            GetEventDispatcherTarget(), OptionBits(kEventHotKeyExclusive), &token
+        )
+        guard result == noErr, let token else { return false }
+        UnregisterEventHotKey(token)
+        return true
     }
 }

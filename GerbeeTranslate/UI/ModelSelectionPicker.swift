@@ -32,6 +32,7 @@ enum ModelSelection: Hashable {
 
 struct ModelSelectionPicker: View {
     @Binding var selection: ModelSelection
+    var accessibilityTitle = "翻译模型"
     @ObservedObject private var local = LLMModelRegistry.shared
     @ObservedObject private var api = APIConfigStore.shared
 
@@ -63,7 +64,7 @@ struct ModelSelectionPicker: View {
             Label(label, systemImage: selection.engine == .local ? "cpu" : "network")
                 .lineLimit(1)
         }
-        .accessibilityLabel("翻译模型：\(label)")
+        .accessibilityLabel("\(accessibilityTitle)：\(label)")
     }
 
     private func option(_ name: String, _ option: ModelSelection) -> some View {

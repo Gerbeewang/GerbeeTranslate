@@ -29,6 +29,9 @@ struct GerbeeTranslateApp: App {
                     delegate.showSettings()
                 }
                 .keyboardShortcut(",", modifiers: .command)
+                Button("请作者喝杯咖啡") {
+                    delegate.showCoffeeSupport()
+                }
             }
             CommandMenu("翻译") {
                 Button("翻译选中文字") {
@@ -37,14 +40,14 @@ struct GerbeeTranslateApp: App {
                 Button("截图区域翻译") {
                     Task { await TranslationFlowController.shared.translateScreenshot() }
                 }
-                Button("智能翻译") {
-                    Task { await TranslationFlowController.shared.smartTranslate() }
-                }
                 Button("打开文本翻译输入框…") {
                     ManualTranslationWindowController.shared.show()
                 }
                 Button("开始或停止实时翻译") {
                     Task { await LiveTranslationController.shared.toggle() }
+                }
+                Button("打开 AI 对话…") {
+                    ChatWindowController.shared.show()
                 }
                 Divider()
                 Button("查看截图译文…") {
@@ -118,16 +121,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let menu = NSMenu()
-        menu.addItem(NSMenuItem(title: "翻译选中文字", action: #selector(translateSelection), keyEquivalent: "t"))
-        menu.addItem(NSMenuItem(title: "截图区域翻译", action: #selector(translateScreenshot), keyEquivalent: "a"))
-        menu.addItem(NSMenuItem(title: "智能翻译", action: #selector(smartTranslate), keyEquivalent: "s"))
+        menu.addItem(NSMenuItem(title: "翻译选中文字", action: #selector(translateSelection), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "截图区域翻译", action: #selector(translateScreenshot), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "打开文本翻译输入框…", action: #selector(showManualTranslation), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "开始或停止实时翻译", action: #selector(toggleLiveTranslation), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "打开 AI 对话…", action: #selector(showChat), keyEquivalent: ""))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "查看截图译文…", action: #selector(showScreenshotTranslation), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "清除截图译文", action: #selector(clearScreenshotTranslation), keyEquivalent: ""))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "设置…", action: #selector(showSettings), keyEquivalent: ","))
+        menu.addItem(NSMenuItem(title: "请作者喝杯咖啡", action: #selector(showCoffeeSupport), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "释放推理内存", action: #selector(releaseMemory), keyEquivalent: ""))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "退出 GerbeeTranslate", action: #selector(quit), keyEquivalent: "q"))
@@ -146,8 +150,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { await TranslationFlowController.shared.translateScreenshot() }
     }
 
-    @objc private func smartTranslate() {
-        Task { await TranslationFlowController.shared.smartTranslate() }
+    @objc private func showChat() {
+        ChatWindowController.shared.show()
     }
 
     @objc private func showManualTranslation() {
@@ -174,6 +178,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func quit() {
         NSApp.terminate(nil)
+    }
+
+    @objc func showCoffeeSupport() {
+        CoffeeSupportWindowController.shared.show()
     }
 
     @objc func showSettings() {

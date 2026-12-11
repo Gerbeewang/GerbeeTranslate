@@ -74,9 +74,9 @@ final class TextSelectionInput: ObservableObject {
             case .noPermission:
                 return "未获得辅助功能权限。请在「系统设置 → 隐私与安全性 → 辅助功能」中启用 GerbeeTranslate。"
             case .noSelection:
-                return "当前没有选中可读取的文字。如果要翻译图片或视频中的文字，请使用截图 OCR 模式（Option + A）。"
+                return "当前没有选中可读取的文字。如果要翻译图片或视频中的文字，请使用「截图区域翻译」。"
             case .clipboardFailed:
-                return "无法通过复制获取选中文字。该应用可能不支持文本选择，请使用截图 OCR 模式（Option + A）。"
+                return "无法通过复制获取选中文字。该应用可能不支持文本选择，可以使用「截图区域翻译」。"
             }
         }
     }

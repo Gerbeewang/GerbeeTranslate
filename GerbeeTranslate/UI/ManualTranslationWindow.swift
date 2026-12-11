@@ -291,8 +291,8 @@ private struct ManualTranslationView: View {
             .controlSize(.small)
 
             ZStack(alignment: .topLeading) {
-                ManualTextEditor(text: $controller.source, onSubmit: controller.translate,
-                                 onCreate: controller.registerEditor)
+                NativeMultilineEditor(text: $controller.source, accessibilityLabel: "原文",
+                                      onSubmit: controller.translate, onCreate: controller.registerEditor)
                 if controller.source.isEmpty {
                     Text("输入或粘贴要翻译的文字")
                         .foregroundStyle(.secondary)
@@ -406,8 +406,9 @@ private struct ManualTranslationView: View {
 }
 
 /// Keep editing, paste, undo and input methods on AppKit's native text system.
-private struct ManualTextEditor: NSViewRepresentable {
+struct NativeMultilineEditor: NSViewRepresentable {
     @Binding var text: String
+    let accessibilityLabel: String
     var onSubmit: () -> Void
     var onCreate: (NSTextView) -> Void
 
@@ -424,7 +425,7 @@ private struct ManualTextEditor: NSViewRepresentable {
         view.allowsUndo = true
         view.font = NSFont.preferredFont(forTextStyle: .body)
         view.textContainerInset = NSSize(width: 7, height: 8)
-        view.setAccessibilityLabel("原文")
+        view.setAccessibilityLabel(accessibilityLabel)
         view.string = text
         view.delegate = context.coordinator
         onCreate(view)
@@ -439,9 +440,9 @@ private struct ManualTextEditor: NSViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
-        var parent: ManualTextEditor
+        var parent: NativeMultilineEditor
 
-        init(_ parent: ManualTextEditor) { self.parent = parent }
+        init(_ parent: NativeMultilineEditor) { self.parent = parent }
 
         func textDidChange(_ notification: Notification) {
             guard let view = notification.object as? NSTextView else { return }

@@ -17,6 +17,7 @@ final class OverlayWindowController: NSObject {
     private var menuTracking = false
     private var optionTask: Task<Void, Never>?
     private var generation = 0
+    private var onDismissLoading: (() -> Void)?
     private var lines: [OCRLine] = []
     private var translations: [Int: String] = [:]
     private var warnings: [String] = []
@@ -28,6 +29,7 @@ final class OverlayWindowController: NSObject {
               hitRegions: [Int: CGRect], screenRect: CGRect, scale: CGFloat,
               style: OverlayStyle, statusText: String?, warnings: [String], ownerPID: pid_t,
               followUpSession: TranslationFollowUpSession? = nil) {
+        onDismissLoading = nil
         close(reason: "replace-with-result")
         self.lines = lines
         self.translations = translations
@@ -84,8 +86,11 @@ final class OverlayWindowController: NSObject {
     }
 
     /// 加载时只显示短暂状态，不用截图冻结原软件的整个选区。
-    func showLoading(image: CGImage, screenRect: CGRect, scale: CGFloat, message: String, ownerPID: pid_t) {
+    func showLoading(image: CGImage, screenRect: CGRect, scale: CGFloat, message: String, ownerPID: pid_t,
+                     onDismiss: @escaping () -> Void) {
+        onDismissLoading = nil
         close(reason: "replace-loading-stage")
+        onDismissLoading = onDismiss
         sourcePID = ownerPID
         let primaryTop = NSScreen.screens.first?.frame.maxY ?? 0
         anchor = CGRect(x: screenRect.minX, y: primaryTop - screenRect.maxY,
@@ -303,6 +308,9 @@ final class OverlayWindowController: NSObject {
         followUpSession?.end()
         followUpSession = nil
         lines = []; translations = [:]; warnings = []
+        let dismiss = onDismissLoading
+        onDismissLoading = nil
+        dismiss?()
     }
 
     var isVisible: Bool { panel?.isVisible ?? false }

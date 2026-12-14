@@ -2,11 +2,14 @@ import AppKit
 import SwiftUI
 
 struct TranslationFollowUpMessage: Identifiable {
+    enum Status { case pending, completed, cancelled, failed }
+
     let id = UUID()
     let role: String
     let text: String
     let original: String
     let includedAppContext: Bool
+    var status: Status = .completed
 }
 
 /// One translation task owns one conversation. No screenshot or global conversation history is kept.
@@ -23,7 +26,6 @@ final class TranslationFollowUpSession: ObservableObject, Identifiable {
     @Published private(set) var isActive = true
     @Published private(set) var error: String?
     @Published private(set) var selectedBlock: Block?
-    private let translationSelection: ModelSelection
     var onTranslationChanged: ((Int, String) -> Void)?
     var onInteraction: (() -> Void)?
     private var operation: Task<Void, Never>?
@@ -43,7 +45,6 @@ final class TranslationFollowUpSession: ObservableObject, Identifiable {
         self.target = target
         self.context = context
         self.selection = selection
-        self.translationSelection = selection
     }
 
     convenience init(original: String, translation: String, target: Language,
@@ -91,7 +92,7 @@ final class TranslationFollowUpSession: ObservableObject, Identifiable {
         let includeApp = TranslationCoordinator.shared.shouldIncludeContext(for: model)
         let payload = makePrompt(question: question, block: block, includeApp: includeApp)
         messages.append(.init(role: "user", text: question, original: block.original,
-                              includedAppContext: includeApp))
+                              includedAppContext: includeApp, status: .pending))
         trimHistory()
         isBusy = true
         error = nil
@@ -108,6 +109,7 @@ final class TranslationFollowUpSession: ObservableObject, Identifiable {
             do {
                 let answer = try await TranslationCoordinator.shared.answer(system: system, user: payload, selection: model)
                 guard let self, self.isActive, self.operationID == token, !Task.isCancelled else { return }
+                self.finishQuestion(.completed)
                 self.messages.append(.init(role: "assistant", text: answer, original: block.original,
                                            includedAppContext: includeApp))
                 self.trimHistory()
@@ -116,10 +118,11 @@ final class TranslationFollowUpSession: ObservableObject, Identifiable {
                 AppPaths.log("followup complete task=\(self.id) block=\(block.id)")
             } catch {
                 guard let self, self.isActive, self.operationID == token, !Task.isCancelled else { return }
+                self.finishQuestion(.failed)
                 self.error = error.localizedDescription
                 self.isBusy = false
                 self.operation = nil
-                AppPaths.log("followup failed task=\(self.id) error=\(error.localizedDescription)")
+                AppPaths.log("followup failed task=\(self.id) engine=\(model.engine)")
             }
         }
         return true
@@ -130,7 +133,7 @@ final class TranslationFollowUpSession: ObservableObject, Identifiable {
         onInteraction?()
         isBusy = true
         error = nil
-        let model = translationSelection
+        let model = selection
         let token = UUID()
         operationID = token
         operation = Task { [weak self] in
@@ -171,6 +174,7 @@ final class TranslationFollowUpSession: ObservableObject, Identifiable {
         operationID = UUID()
         operation?.cancel()
         operation = nil
+        finishQuestion(.cancelled)
         isBusy = false
     }
 
@@ -191,35 +195,43 @@ final class TranslationFollowUpSession: ObservableObject, Identifiable {
         if messages.count > 40 { messages.removeFirst(messages.count - 40) }
     }
 
+    private func finishQuestion(_ status: TranslationFollowUpMessage.Status) {
+        guard messages.last?.status == .pending else { return }
+        messages[messages.count - 1].status = status
+    }
+
     /// Bound nearby text and older turns; never resend the whole OCR result or an image.
     private func makePrompt(question: String, block: Block, includeApp: Bool) -> String {
         var history: [[String: String]] = []
         var remaining = 1100
-        for message in messages.reversed() where includeApp || !message.includedAppContext {
+        for message in messages.reversed() where message.status == .completed
+            && (includeApp || !message.includedAppContext) {
             guard remaining > 0, history.count < 8 else { break }
             let text = String(message.text.prefix(min(450, remaining)))
             remaining -= text.count
             history.insert(["role": message.role, "text": text,
                             "original": String(message.original.prefix(100))], at: 0)
         }
-        var nearby: [String] = []
-        remaining = 450
-        for line in block.nearby {
-            guard remaining > 0 else { break }
-            let text = String(line.prefix(remaining))
-            nearby.append(text)
-            remaining -= text.count
-        }
         var payload: [String: Any] = [
             "task_id": id.uuidString,
             "target_language": target.promptName,
             "selected_text": ["original": String(block.original.prefix(700)),
                               "translation": String(block.translation.prefix(700))],
-            "nearby_context": nearby,
             "question": question,
             "conversation_history": history,
             "reference_note": "Long reference texts and older turns may be truncated. Nearby text is context only."
         ]
+        if includeApp {
+            var nearby: [String] = []
+            remaining = 450
+            for line in block.nearby {
+                guard remaining > 0 else { break }
+                let text = String(line.prefix(remaining))
+                nearby.append(text)
+                remaining -= text.count
+            }
+            payload["nearby_context"] = nearby
+        }
         if includeApp, let context {
             let promptContext = PromptContext.make(from: context, useGlossary: false)
             payload["application"] = ["name": context.appName, "bundle_id": context.bundleID,
@@ -366,13 +378,15 @@ private struct TranslationFollowUpView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(message.role == "user" ? "你" : "AI").font(.caption).foregroundStyle(.secondary)
                                 Text(message.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                                if message.status == .cancelled { Text("已取消").font(.caption).foregroundStyle(.secondary) }
+                                if message.status == .failed { Text("未收到回复").font(.caption).foregroundStyle(.secondary) }
                             }.id(message.id)
                         }
                         if session.isBusy { ProgressView("正在思考…").controlSize(.small) }
                     }
                 }
-                .onChange(of: session.messages.count) {
-                    if let id = session.messages.last?.id { reader.scrollTo(id, anchor: .bottom) }
+                .onChange(of: session.messages.last?.id, initial: true) { _, id in
+                    if let id { reader.scrollTo(id, anchor: .bottom) }
                 }
             }
             if let error = session.error { Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled) }

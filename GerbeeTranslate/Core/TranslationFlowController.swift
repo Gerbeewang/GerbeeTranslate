@@ -15,15 +15,51 @@ final class TranslationFlowController: ObservableObject {
     /// 最近一次任务的结果摘要（供菜单栏显示）
     @Published private(set) var lastSummary = ""
 
+    private var currentTask: Task<Void, Never>?
+
     private init() {}
+
+    func cancelCurrent() {
+        guard currentTask != nil else { return }
+        cancelWork()
+        SelectionOverlayController.shared.cancel()
+        OverlayWindowController.shared.close()
+        TextTranslationWindowController.shared.close()
+    }
+
+    private func cancelWork() {
+        currentTask?.cancel()
+        currentTask = nil
+        isBusy = false
+        statusText = ""
+    }
+
+    private func run(_ operation: @escaping @MainActor (Int) async -> Void) async {
+        LiveTranslationController.shared.stop()
+        cancelCurrent()
+        let sequence = TranslationDispatcher.shared.nextSequence()
+        isBusy = true
+        let task = Task {
+            guard !Task.isCancelled else { return }
+            await operation(sequence)
+        }
+        currentTask = task
+        await task.value
+        guard currentTask == task else { return }
+        currentTask = nil
+        isBusy = false
+        statusText = ""
+    }
 
     // MARK: - 模式 A：选中文字直接翻译
 
     /// 翻译当前选中文字（不调用 OCR）
     func translateSelectedText() async {
-        guard !isBusy else { return }
-        isBusy = true
-        defer { isBusy = false }
+        await run(performTextTranslation)
+    }
+
+    private func performTextTranslation(sequence: Int) async {
+        TextTranslationWindowController.shared.close()
 
         // 1) 先记录前台应用（必须在自己的窗口出现之前）
         let frontmost = AppContextDetector.shared.captureFrontmostApp()
@@ -41,17 +77,19 @@ final class TranslationFlowController: ObservableObject {
         }
 
         statusText = "正在获取选中文字…"
-        TextTranslationWindowController.shared.showLoading(near: nil, message: "正在获取选中文字…")
 
         // 3) 获取选中文字
         let selection: SelectedTextResult
         do {
             selection = try await TextSelectionInput.shared.fetchSelection(frontmost: frontmost)
+            guard !Task.isCancelled else { return }
         } catch {
+            guard !Task.isCancelled else { return }
             TextTranslationWindowController.shared.showError(
                 error.localizedDescription,
                 near: nil,
-                hint: "如果要翻译图片或视频中的文字，请使用「截图区域翻译」。"
+                hint: TextSelectionInput.shared.showFallbackHint
+                    ? "如果要翻译图片或视频中的文字，请使用「截图区域翻译」。" : nil
             )
             lastSummary = "文本模式失败：\(error.localizedDescription)"
             return
@@ -60,64 +98,36 @@ final class TranslationFlowController: ObservableObject {
         // 4) 解析上下文
         let context = resolveContext(frontmost: frontmost, selectionRect: selection.selectionRect)
 
-        // 5) 目标语言与引擎
-        let prefs = ToolbarPreferences.shared
-        let target = TranslationDispatcher.resolveTarget(
-            userPicked: prefs.userPickedLanguage, current: prefs.targetLanguage,
-            sourceText: selection.text
-        )
-        let sequence = TranslationDispatcher.shared.nextSequence()
-        let selectionModel = ModelSelection.current()
-
         statusText = "正在翻译…"
-        TextTranslationWindowController.shared.showLoading(near: selection.selectionRect, message: "正在翻译…")
-
-        do {
-            let result = try await TranslationDispatcher.shared.translateText(
-                selection, target: target, engine: selectionModel.engine,
-                apiConfigID: selectionModel.apiConfigID,
-                context: context, sequence: sequence, localModelID: selectionModel.localModelID
-            )
-            // 丢弃过期结果，防止任务错位
-            guard TranslationDispatcher.shared.isCurrent(sequence) else {
-                AppPaths.log("text result discarded (stale sequence \(sequence))")
-                return
-            }
-            let autoClose = AppearanceStore.shared.style.autoCloseSeconds
-            TextTranslationWindowController.shared.show(
-                result: result, near: selection.selectionRect,
-                target: target, autoCloseSeconds: autoClose, context: context, selection: selectionModel
-            )
+        let window = TextTranslationWindowController.shared
+        await window.translate(selection, context: context, model: .current(), sequence: sequence)
+        guard !Task.isCancelled, window.isVisible else { return }
+        switch window.state {
+        case .result(let result, _, _):
             lastSummary = "文本翻译完成（\(result.original.count) 字）"
-        } catch {
-            TextTranslationWindowController.shared.showError(
-                error.localizedDescription, near: selection.selectionRect
-            )
-            lastSummary = "文本翻译失败：\(error.localizedDescription)"
+        case .error(let message, _):
+            lastSummary = "文本翻译失败：\(message)"
+        case .loading:
+            break
         }
-        statusText = ""
     }
 
     // MARK: - 模式 B：截图 OCR 翻译
 
     /// 截图框选并 OCR 翻译
     func translateScreenshot() async {
+        await run(performScreenshotTranslation)
+    }
+
+    private func performScreenshotTranslation(sequence: Int) async {
         let trace = String(UUID().uuidString.prefix(8))
         let started = ContinuousClock.now
         var stage = "开始截图"
         func logStage(_ message: String) {
             AppPaths.log("[截图 \(trace)] \(message) elapsed=\(started.duration(to: .now))")
         }
-        logStage("开始截图 isBusy=\(isBusy)")
-        guard !isBusy else {
-            logStage("拒绝新任务：已有任务进行中 status=\(statusText)")
-            return
-        }
-        isBusy = true
-        defer {
-            isBusy = false
-            logStage("任务退出 lastStage=\(stage)")
-        }
+        logStage("开始截图")
+        defer { logStage("任务退出 lastStage=\(stage)") }
 
         // 1) 先记录前台应用（必须在自己的截图界面出现之前）
         let frontmost = AppContextDetector.shared.captureFrontmostApp()
@@ -135,6 +145,7 @@ final class TranslationFlowController: ObservableObject {
 
         // 新截图前移除旧译文，避免把自己的覆盖层再次识别。
         OverlayWindowController.shared.close()
+        TextTranslationWindowController.shared.close()
 
         // 3) 框选
         stage = "等待框选确认"
@@ -144,10 +155,10 @@ final class TranslationFlowController: ObservableObject {
                 continuation.resume(returning: result)
             }
         }
+        guard !Task.isCancelled else { return }
         guard let sel = selection else {
             stage = "框选取消"
             logStage(stage)
-            statusText = ""
             return
         }
 
@@ -158,6 +169,7 @@ final class TranslationFlowController: ObservableObject {
         let image: CGImage
         do {
             image = try await ScreenCapture.capture(rect: sel.rect)
+            guard !Task.isCancelled else { return }
             if UserDefaults.standard.bool(forKey: "diagnostics.captureImages"),
                let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) {
                 let url = AppPaths.logs.appendingPathComponent("capture-\(trace).png")
@@ -167,6 +179,7 @@ final class TranslationFlowController: ObservableObject {
             stage = "截图完成"
             logStage("截图完成 pixels=\(image.width)x\(image.height)")
         } catch {
+            guard !Task.isCancelled else { return }
             logStage("截图失败：\(error)")
             presentError(error.localizedDescription)
             return
@@ -177,20 +190,22 @@ final class TranslationFlowController: ObservableObject {
         logStage(stage)
         statusText = "正在识别文字…"
         OverlayWindowController.shared.showLoading(image: image, screenRect: sel.rect,
-                                                   scale: sel.scale, message: "正在识别文字…", ownerPID: frontmost.pid)
+                                                   scale: sel.scale, message: "正在识别文字…", ownerPID: frontmost.pid,
+                                                   onDismiss: cancelWork)
         var presentationGeneration = OverlayWindowController.shared.presentationGeneration
         let lines: [OCRLine]
         do {
             let r = try await OCRService.shared.recognize(image)
+            guard !Task.isCancelled else { return }
             lines = r.lines
             stage = "OCR 完成"
             logStage("OCR 完成：\(lines.count) lines, backend=\(r.backend), det=\(r.detMs)ms rec=\(r.recMs)ms")
         } catch {
+            guard !Task.isCancelled else { return }
             logStage("失败 stage=\(stage) error=\(error)")
             guard OverlayWindowController.shared.isVisible,
                   OverlayWindowController.shared.presentationGeneration == presentationGeneration else {
                 logStage("源界面已变化，忽略过期任务错误")
-                statusText = ""
                 return
             }
             OverlayWindowController.shared.close()
@@ -202,7 +217,6 @@ final class TranslationFlowController: ObservableObject {
         guard OverlayWindowController.shared.isVisible,
               OverlayWindowController.shared.presentationGeneration == presentationGeneration else {
             logStage("源界面已变化，丢弃过期 OCR 结果")
-            statusText = ""
             return
         }
         guard !lines.isEmpty else {
@@ -223,14 +237,14 @@ final class TranslationFlowController: ObservableObject {
             userPicked: prefs.userPickedLanguage, current: prefs.targetLanguage,
             sourceText: allText
         )
-        let sequence = TranslationDispatcher.shared.nextSequence()
         let selectionModel = ModelSelection.current()
 
         stage = "翻译开始"
         logStage("翻译开始 lines=\(lines.count) target=\(target) engine=\(selectionModel.engine)")
         statusText = "正在翻译…"
         OverlayWindowController.shared.showLoading(image: image, screenRect: sel.rect,
-                                                   scale: sel.scale, message: "正在翻译 \(lines.count) 段文字…", ownerPID: frontmost.pid)
+                                                   scale: sel.scale, message: "正在翻译 \(lines.count) 段文字…", ownerPID: frontmost.pid,
+                                                   onDismiss: cancelWork)
         presentationGeneration = OverlayWindowController.shared.presentationGeneration
 
         do {
@@ -241,7 +255,7 @@ final class TranslationFlowController: ObservableObject {
             )
             stage = "翻译完成"
             logStage("翻译完成 translations=\(result.translations.count) ids=\(result.translations.keys.sorted()) warnings=\(result.warnings)")
-            guard TranslationDispatcher.shared.isCurrent(sequence) else {
+            guard !Task.isCancelled, TranslationDispatcher.shared.isCurrent(sequence) else {
                 AppPaths.log("screenshot result discarded (stale sequence \(sequence))")
                 return
             }
@@ -249,7 +263,6 @@ final class TranslationFlowController: ObservableObject {
             guard OverlayWindowController.shared.isVisible,
                   OverlayWindowController.shared.presentationGeneration == presentationGeneration else {
                 logStage("源界面已变化，丢弃过期译文")
-                statusText = ""
                 return
             }
             // 8) 原文位置覆盖译文
@@ -264,18 +277,17 @@ final class TranslationFlowController: ObservableObject {
             logStage(stage)
             lastSummary = "截图翻译完成（\(lines.count) 段）"
         } catch {
+            guard !Task.isCancelled else { return }
             logStage("失败 stage=\(stage) error=\(error)")
             guard OverlayWindowController.shared.isVisible,
                   OverlayWindowController.shared.presentationGeneration == presentationGeneration else {
                 logStage("源界面已变化，忽略过期任务错误")
-                statusText = ""
                 return
             }
             OverlayWindowController.shared.close()
             presentError(error.localizedDescription)
             lastSummary = "翻译失败：\(error.localizedDescription)"
         }
-        statusText = ""
     }
 
     // MARK: - 渲染

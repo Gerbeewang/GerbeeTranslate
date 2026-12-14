@@ -30,6 +30,13 @@ enum ModelSelection: Hashable {
     }
 }
 
+private extension InstalledLLMModel {
+    var pickerTitle: String {
+        guard !quantization.isEmpty, !name.localizedCaseInsensitiveContains(quantization) else { return name }
+        return "\(name) · \(quantization)"
+    }
+}
+
 struct ModelSelectionPicker: View {
     @Binding var selection: ModelSelection
     var accessibilityTitle = "翻译模型"
@@ -40,7 +47,7 @@ struct ModelSelectionPicker: View {
         switch selection {
         case .local(let id):
             let model = id.flatMap { id in local.models.first { $0.id == id } } ?? (id == nil ? local.selectedModel : nil)
-            return model?.name ?? "本地模型"
+            return model?.pickerTitle ?? "本地模型"
         case .api(let id):
             return (id.flatMap { api.config(id: $0) } ?? (id == nil ? api.defaultConfig : nil))?.name ?? "API 模型"
         }
@@ -50,7 +57,7 @@ struct ModelSelectionPicker: View {
         Menu {
             Section("本地模型") {
                 ForEach(local.models.filter(\.exists)) { model in
-                    option(model.name, .local(modelID: model.id))
+                    option(model.pickerTitle, .local(modelID: model.id))
                 }
                 if !local.models.contains(where: \.exists) { Text("请在设置中导入本地模型") }
             }

@@ -163,7 +163,7 @@ private struct LiveControls: View {
                 ModelSelectionPicker(selection: $controller.model)
                 Button("清空缓存") { controller.clearCache() }
                 Button("选择译文") { controller.showResults() }
-                    .disabled(controller.followUp == nil)
+                    .disabled(!controller.canShowResults)
                     .help("暂停监测，选择、复制或追问译文")
                 Spacer(minLength: 0)
             }

@@ -13,7 +13,11 @@ struct InstalledLLMModel: Codable, Identifiable, Hashable {
     var installedAt: Date
     var sha256: String
 
-    var exists: Bool { FileManager.default.fileExists(atPath: path) }
+    var exists: Bool {
+        let url = URL(fileURLWithPath: path)
+        let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        return info?.isRegularFile == true && info?.fileSize == Int(sizeBytes)
+    }
 }
 
 /// GGUF 模型注册表
@@ -38,21 +42,39 @@ final class LLMModelRegistry: ObservableObject {
         models.first { $0.id == selectedModelID && $0.exists }
     }
 
+    func isInstalled(_ catalog: CatalogModel) -> Bool {
+        guard let file = catalog.files.first(where: { $0.role == .gguf }) else { return false }
+        // 允许使用同名的旧版或自定义量化，但不因此隐藏当前目录版本的下载入口。
+        return models.contains {
+            $0.sizeBytes == file.size && URL(fileURLWithPath: $0.path).lastPathComponent == file.filename && $0.exists
+        }
+    }
+
+    private func autoSelectIfNeeded() {
+        if selectedModel == nil {
+            selectedModelID = models.first(where: \.exists)?.id ?? ""
+        }
+    }
+
     func load() {
-        let fm = FileManager.default
         // 与 save() 保持一致：installedAt 以 ISO8601 字符串存储
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         if let data = try? Data(contentsOf: AppPaths.llmRegistry),
            let decoded = try? decoder.decode([InstalledLLMModel].self, from: data) {
-            models = decoded.filter { fm.fileExists(atPath: $0.path) }
+            // 旧版注册表的训练上下文固定为 4096。按实际文件头刷新，保留原有 ID 和来源。
+            models = decoded.compactMap { stored in
+                guard let current = Self.inspect(gguf: URL(fileURLWithPath: stored.path)) else { return nil }
+                var model = stored
+                model.contextLength = current.contextLength
+                model.parameterCount = current.parameterCount
+                model.sizeBytes = current.sizeBytes
+                return model
+            }
         } else {
             models = []
         }
         scanDisk()
-        if !models.contains(where: { $0.id == selectedModelID && $0.exists }) {
-            selectedModelID = models.first?.id ?? ""
-        }
     }
 
     private func save() {
@@ -65,6 +87,7 @@ final class LLMModelRegistry: ObservableObject {
 
     /// 递归扫描 LLMModels 目录，自动登记所有 .gguf 文件
     func scanDisk() {
+        defer { autoSelectIfNeeded() }
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(at: AppPaths.llmModels,
                                             includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
@@ -79,7 +102,10 @@ final class LLMModelRegistry: ObservableObject {
             if n.hasPrefix("mmproj") || n.hasPrefix("mtp-") { continue }
             found.append(url.path)
         }
-        var changed = false
+        // 同一路径下的文件可能已被修复下载替换，先清除陈旧记录再重新解析。
+        let before = models.count
+        models.removeAll { !$0.exists }
+        var changed = models.count != before
         for path in found {
             if models.contains(where: { $0.path == path }) { continue }
             if let m = Self.inspect(gguf: URL(fileURLWithPath: path)) {
@@ -87,10 +113,7 @@ final class LLMModelRegistry: ObservableObject {
                 changed = true
             }
         }
-        // 移除已不存在的记录
-        let before = models.count
-        models.removeAll { !fm.fileExists(atPath: $0.path) }
-        if changed || models.count != before {
+        if changed {
             models.sort { $0.name < $1.name }
             save()
         }
@@ -102,10 +125,10 @@ final class LLMModelRegistry: ObservableObject {
         guard let attrs = try? fm.attributesOfItem(atPath: url.path),
               let size = attrs[.size] as? Int64 else { return nil }
         let filename = url.lastPathComponent
-        let meta = GGUFReader.read(url: url)
-        let name = meta?.name ?? filename.replacingOccurrences(of: ".gguf", with: "")
-        let quant = meta?.quantization ?? inferQuantization(filename)
-        let params = meta?.parameterCount ?? inferParams(name)
+        guard let meta = GGUFReader.read(url: url) else { return nil }
+        let name = meta.name ?? filename.replacingOccurrences(of: ".gguf", with: "")
+        let quant = meta.quantization ?? inferQuantization(filename)
+        let params = meta.parameterCount ?? inferParams(name)
         return InstalledLLMModel(
             id: url.path,
             name: name,
@@ -113,7 +136,7 @@ final class LLMModelRegistry: ObservableObject {
             sizeBytes: size,
             quantization: quant,
             parameterCount: params,
-            contextLength: meta?.contextLength ?? 4096,
+            contextLength: meta.contextLength ?? 4096,
             source: "本地文件",
             installedAt: (attrs[.creationDate] as? Date) ?? Date(),
             sha256: ""
@@ -133,8 +156,8 @@ final class LLMModelRegistry: ObservableObject {
 
     static func inferParams(_ name: String) -> String {
         let lower = name.lowercased()
-        for p in ["0.5b", "1b", "1.5b", "2b", "3b", "4b", "7b", "8b", "9b", "12b", "14b", "20b", "27b", "32b", "70b"] {
-            if lower.contains(p) { return p.uppercased() }
+        if let range = lower.range(of: #"[0-9]+(?:\.[0-9]+)?b\b"#, options: .regularExpression) {
+            return lower[range].uppercased()
         }
         return "未知"
     }
@@ -143,6 +166,7 @@ final class LLMModelRegistry: ObservableObject {
         models.removeAll { $0.path == model.path }
         models.append(model)
         models.sort { $0.name < $1.name }
+        autoSelectIfNeeded()
         save()
     }
 
@@ -152,9 +176,7 @@ final class LLMModelRegistry: ObservableObject {
             try fm.removeItem(atPath: model.path)
         }
         models.removeAll { $0.id == model.id }
-        if selectedModelID == model.id {
-            selectedModelID = models.first?.id ?? ""
-        }
+        autoSelectIfNeeded()
         save()
     }
 
@@ -182,6 +204,7 @@ final class LLMModelRegistry: ObservableObject {
         }
         try fm.copyItem(at: url, to: dest)
         guard let m = Self.inspect(gguf: dest) else {
+            try? fm.removeItem(at: dest)
             throw NSError(domain: "LLMModelRegistry", code: 3, userInfo: [
                 NSLocalizedDescriptionKey: "无法读取 GGUF 模型信息"
             ])
@@ -201,54 +224,112 @@ enum GGUFReader {
     }
 
     static func read(url: URL) -> Meta? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
-        guard let magic = try? handle.read(upToCount: 4), magic == Data("GGUF".utf8) else { return nil }
-        guard let _ = try? handle.read(upToCount: 4) else { return nil }  // version
-        guard let t = try? handle.read(upToCount: 8), let tensorCount = u64(t) else { return nil }
-        _ = tensorCount
-        guard let k = try? handle.read(upToCount: 8), let kvCount = u64(k) else { return nil }
+        // 只触及文件头和张量目录的页，不加载数 GB 的权重或构造完整词表。
+        guard let data = try? Data(contentsOf: url, options: .alwaysMapped) else { return nil }
+        return try? data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            var reader = Reader(bytes: bytes)
+            return try reader.readHeader()
+        }
+    }
 
-        var meta = Meta()
-        for _ in 0..<min(kvCount, 64) {
-            guard let kn = try? handle.read(upToCount: 8), let keyLen = u64(kn), keyLen < 1024 else { break }
-            guard let keyData = try? handle.read(upToCount: Int(keyLen)),
-                  let key = String(data: keyData, encoding: .utf8) else { break }
-            guard let td = try? handle.read(upToCount: 4), let type = u32(td) else { break }
-            switch type {
-            case 0, 1, 7: _ = try? handle.read(upToCount: 1)           // int8/uint8/bool
-            case 2, 3: _ = try? handle.read(upToCount: 2)               // int16/uint16
-            case 4, 5, 6: _ = try? handle.read(upToCount: 4)            // int32/uint32/float
-            case 10, 11, 12: _ = try? handle.read(upToCount: 8)         // uint64/int64/float64
-            case 8:                                                      // string
-                guard let sl = try? handle.read(upToCount: 8), let len = u64(sl), len < 1 << 20 else { return meta }
-                guard let sd = try? handle.read(upToCount: Int(len)) else { return meta }
-                let s = String(data: sd, encoding: .utf8)
-                if key == "general.name" { meta.name = s }
-            case 9:                                                      // array：跳过
-                guard let et = try? handle.read(upToCount: 4), let elemType = u32(et),
-                      let cl = try? handle.read(upToCount: 8), let count = u64(cl) else { return meta }
-                if elemType == 8 {
-                    for _ in 0..<min(count, 1000) {
-                        guard let sl = try? handle.read(upToCount: 8), let len = u64(sl), len < 1 << 20 else { return meta }
-                        _ = try? handle.read(upToCount: Int(len))
-                    }
-                } else {
-                    let sz = [0:1, 1:1, 2:2, 3:2, 4:4, 5:4, 6:4, 7:1, 10:8, 11:8, 12:8][Int(elemType)] ?? 4
-                    _ = try? handle.read(upToCount: Int(count) * sz)
+    private struct Reader {
+        let bytes: UnsafeRawBufferPointer
+        var index = 0
+        let invalid = CocoaError(.fileReadCorruptFile)
+
+        mutating func skip(_ count: Int) throws {
+            guard count <= bytes.count - index else { throw invalid }
+            index += count
+        }
+
+        mutating func number<T: FixedWidthInteger>(_ type: T.Type) throws -> Int {
+            let start = index
+            try skip(MemoryLayout<T>.size)
+            let value = bytes.loadUnaligned(fromByteOffset: start, as: type)
+            guard let result = Int(exactly: T(littleEndian: value)) else { throw invalid }
+            return result
+        }
+
+        mutating func string() throws -> String {
+            let length = try number(UInt64.self)
+            guard length <= 1 << 20 else { throw invalid }
+            let start = index
+            try skip(length)
+            return String(decoding: bytes[start..<index], as: UTF8.self)
+        }
+
+        mutating func skipValues(type: Int, count: Int) throws {
+            if type == 8 { // GGUF 字符串按字节数编码，包括词表中非 UTF-8 的词元。
+                for _ in 0..<count {
+                    let length = try number(UInt64.self)
+                    try skip(length)
                 }
-            default: return meta
+            } else {
+                let width: Int
+                switch type {
+                case 0, 1, 7: width = 1
+                case 2, 3: width = 2
+                case 4, 5, 6: width = 4
+                case 10, 11, 12: width = 8
+                default: throw invalid
+                }
+                guard count <= (bytes.count - index) / width else { throw invalid }
+                try skip(count * width)
             }
         }
-        return meta
-    }
 
-    private static func u64(_ d: Data) -> UInt64? {
-        guard d.count == 8 else { return nil }
-        return d.withUnsafeBytes { $0.load(as: UInt64.self) }
-    }
-    private static func u32(_ d: Data) -> UInt32? {
-        guard d.count == 4 else { return nil }
-        return d.withUnsafeBytes { $0.load(as: UInt32.self) }
+        mutating func readHeader() throws -> Meta {
+            guard bytes.starts(with: "GGUF".utf8) else { throw invalid }
+            try skip(4)
+            guard try (2...3).contains(number(UInt32.self)) else { throw invalid }
+            let tensorCount = try number(UInt64.self)
+            let kvCount = try number(UInt64.self)
+            guard tensorCount > 0 else { throw invalid }
+
+            var meta = Meta()
+            var alignment = 32
+            for _ in 0..<kvCount {
+                let key = try string()
+                let type = try number(UInt32.self)
+                switch type {
+                case 4, 5:
+                    let value = try number(UInt32.self)
+                    if key.hasSuffix(".context_length") { meta.contextLength = value }
+                    if key == "general.alignment" { alignment = value }
+                case 8 where key == "general.name": meta.name = try string()
+                case 8 where key == "general.size_label": meta.parameterCount = try string()
+                case 9:
+                    let elementType = try number(UInt32.self)
+                    let count = try number(UInt64.self)
+                    try skipValues(type: elementType, count: count)
+                default: try skipValues(type: type, count: 1)
+                }
+            }
+
+            // 元数据齐全不代表权重完整。偏移相对于对齐后的数据区，须校验到最后一个张量。
+            var required = 0
+            for _ in 0..<tensorCount {
+                try skipValues(type: 8, count: 1)
+                let dimensions = try number(UInt32.self)
+                guard (1...4).contains(dimensions) else { throw invalid }
+                var elements = 1
+                for _ in 0..<dimensions {
+                    let length = try number(UInt64.self)
+                    guard length > 0, length <= Int.max / elements else { throw invalid }
+                    elements *= length
+                }
+                let type = try number(UInt32.self)
+                let offset = try number(UInt64.self)
+                // F32、F16 和 BF16 按实际宽度检查。量化张量仅检查起始位置，下载另有 SHA256 校验。
+                let width = type == 0 ? 4 : (type == 1 || type == 30 ? 2 : 0)
+                let (length, overflow) = elements.multipliedReportingOverflow(by: width)
+                guard !overflow, offset <= bytes.count - max(1, length) else { throw invalid }
+                required = max(required, offset + max(1, length))
+            }
+            guard alignment > 0 else { throw invalid }
+            try skip((alignment - index % alignment) % alignment)
+            try skip(required)
+            return meta
+        }
     }
 }

@@ -187,13 +187,13 @@ GerbeeTranslate 安装说明
 1. 把 GerbeeTranslate.app 拖到 Applications 文件夹。
 2. 首次启动时，在「系统设置 → 隐私与安全性」中授权：
    • 屏幕录制（截图 OCR 翻译必需）
-   • 辅助功能（翻译选中文字与全局快捷键必需）
+   • 辅助功能（读取选中文字时需要）
 3. 默认快捷键（可在「设置 → 常规」调整）：
-   Control + Shift + Command + E  翻译当前选中文字
-   Control + Shift + Command + A  截图区域翻译
-   Control + Shift + Command + I  打开文本翻译输入框
-   Control + Shift + Command + L  开始或停止实时翻译
-   Control + Shift + Command + J  打开 AI 对话
+   Control + Shift + W  翻译当前选中文字
+   Control + Shift + Q  截图区域翻译
+   Control + Shift + I  打开文本翻译输入框
+   Control + Shift + L  开始或停止实时翻译
+   Control + Shift + J  打开 AI 对话
 
 说明：
 • 运行环境为 Apple Silicon，应用部署目标为 macOS 15.0。

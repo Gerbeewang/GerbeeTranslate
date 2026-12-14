@@ -4,45 +4,79 @@ import SwiftUI
 /// 选中文字模式的轻量翻译浮窗。
 /// 不使用截图画布；显示原文、译文、复制按钮；可拖动、可关闭、可自动关闭。
 @MainActor
-final class TextTranslationWindowController: NSObject {
+final class TextTranslationWindowController: NSObject, ObservableObject {
     static let shared = TextTranslationWindowController()
 
     private var panel: NSPanel?
     private var autoCloseTimer: Timer?
     private var followUpSession: TranslationFollowUpSession?
     private var generation = 0
+    private var request: Task<Void, Never>?
+    private var input: (selection: SelectedTextResult, context: AppContext?, model: ModelSelection)?
+    @Published private(set) var state: TextTranslationView.State = .loading
+    @Published private(set) var targetOverride = UserDefaults.standard.string(forKey: "text.targetLanguage")
+        .flatMap(Language.init(rawValue:))
 
-    /// 显示加载状态
-    func showLoading(near rect: CGRect?, message: String) {
-        present(view: TextTranslationView(state: .loading(message), onClose: { [weak self] in self?.close() }),
-                near: rect, autoClose: 0)
-    }
+    var canChooseTarget: Bool { input != nil }
 
-    /// 显示错误
     func showError(_ message: String, near rect: CGRect?, hint: String? = nil) {
-        present(view: TextTranslationView(state: .error(message, hint), onClose: { [weak self] in self?.close() }),
-                near: rect, autoClose: 12)
-    }
-
-    /// 显示翻译结果
-    func show(result: TranslationDispatcher.TextResult, near rect: CGRect?,
-              target: Language, autoCloseSeconds: Double,
-              context: AppContext? = nil, selection: ModelSelection? = nil) {
-        let session = TranslationFollowUpSession(original: result.original, translation: result.translation,
-            target: target, context: context ?? result.context, selection: selection ?? .current())
-        session.onInteraction = { [weak self] in
-            self?.autoCloseTimer?.invalidate()
-            self?.autoCloseTimer = nil
-        }
-        present(view: TextTranslationView(
-            state: .result(result, target, session),
-            onClose: { [weak self] in self?.close() }
-        ), near: rect, autoClose: autoCloseSeconds)
-        followUpSession = session
-    }
-
-    private func present(view: TextTranslationView, near rect: CGRect?, autoClose: Double) {
         close()
+        state = .error(message, hint)
+        present(near: rect)
+        scheduleClose(after: 12)
+    }
+
+    func translate(_ selection: SelectedTextResult, context: AppContext?, model: ModelSelection,
+                   sequence: Int) async {
+        close()
+        input = (selection, context, model)
+        startTranslation(sequence: sequence)
+        present(near: selection.selectionRect)
+        await request?.value
+    }
+
+    func chooseTarget(_ language: Language?) {
+        guard input != nil, targetOverride != language else { return }
+        targetOverride = language
+        UserDefaults.standard.set(language?.rawValue, forKey: "text.targetLanguage")
+        startTranslation(sequence: 0)
+    }
+
+    private func startTranslation(sequence: Int) {
+        guard let input else { return }
+        generation += 1
+        request?.cancel()
+        autoCloseTimer?.invalidate()
+        followUpSession?.end()
+        followUpSession = nil
+        state = .loading
+        let target = targetOverride ?? Language.defaultTarget(forSourceText: input.selection.text)
+        let model = input.model
+        AppPaths.log("text translation start engine=\(model.engine.rawValue) target=\(target.rawValue)")
+        request = Task { [weak self] in
+            do {
+                let result = try await TranslationDispatcher.shared.translateText(
+                    input.selection, target: target, engine: model.engine, apiConfigID: model.apiConfigID,
+                    context: input.context, sequence: sequence, localModelID: model.localModelID
+                )
+                guard let self, !Task.isCancelled else { return }
+                let session = TranslationFollowUpSession(original: result.original, translation: result.translation,
+                                                        target: target, context: result.context, selection: model)
+                session.onInteraction = { [weak self] in self?.autoCloseTimer?.invalidate() }
+                followUpSession = session
+                state = .result(result, target, session)
+                scheduleClose(after: AppearanceStore.shared.style.autoCloseSeconds)
+                AppPaths.log("text translation complete target=\(target.rawValue)")
+            } catch {
+                guard let self, !Task.isCancelled else { return }
+                state = .error(error.localizedDescription, nil)
+                AppPaths.log("text translation failed target=\(target.rawValue)")
+            }
+        }
+    }
+
+    private func present(near rect: CGRect?) {
+        let view = TextTranslationView(controller: self)
         let size = CGSize(width: 440, height: 310)
         let hosting = NSHostingView(rootView: view)
         hosting.frame = NSRect(origin: .zero, size: size)
@@ -50,6 +84,7 @@ final class TextTranslationWindowController: NSObject {
         let p = TextResultPanel(contentRect: NSRect(origin: .zero, size: size),
                         styleMask: [.nonactivatingPanel, .borderless, .resizable],
                         backing: .buffered, defer: false)
+        p.contentMinSize = NSSize(width: 365, height: 160)
         p.level = AppearanceStore.shared.alwaysOnTop ? .floating : .normal
         p.isOpaque = false
         p.backgroundColor = .clear
@@ -64,14 +99,15 @@ final class TextTranslationWindowController: NSObject {
 
         // 定位：靠近选中文字，不遮挡主要阅读区域（优先放在选区下方）
         var origin = CGPoint(x: 0, y: 0)
-        if let r = rect, let screen = NSScreen.screens.first(where: { $0.frame.intersects(r) }) ?? NSScreen.main {
-            let totalHeight = NSScreen.screens.map(\.frame.maxY).max() ?? screen.frame.maxY
-            let appkitY = totalHeight - r.maxY
-            origin = CGPoint(x: r.minX, y: appkitY - size.height - 10)
+        if var r = rect, let primary = NSScreen.screens.first {
+            // AX reports global top-left coordinates relative to the primary display.
+            r.origin.y = primary.frame.maxY - r.maxY
+            let screen = NSScreen.screens.first { $0.frame.intersects(r) } ?? NSScreen.main ?? primary
+            origin = CGPoint(x: r.minX, y: r.minY - size.height - 10)
             let visible = screen.visibleFrame
             if origin.y < visible.minY {
                 // 下方空间不足 → 放到选区上方
-                origin.y = appkitY + r.height + 10
+                origin.y = r.maxY + 10
             }
             origin.x = max(visible.minX + 8, min(origin.x, visible.maxX - size.width - 8))
             origin.y = max(visible.minY + 8, min(origin.y, visible.maxY - size.height - 8))
@@ -82,7 +118,9 @@ final class TextTranslationWindowController: NSObject {
         p.setFrameOrigin(origin)
         p.makeKeyAndOrderFront(nil)
         panel = p
+    }
 
+    private func scheduleClose(after autoClose: Double) {
         if autoClose > 0 {
             let currentGeneration = generation
             autoCloseTimer = Timer.scheduledTimer(withTimeInterval: autoClose, repeats: false) { [weak self] _ in
@@ -96,6 +134,9 @@ final class TextTranslationWindowController: NSObject {
 
     func close() {
         generation += 1
+        request?.cancel()
+        request = nil
+        input = nil
         autoCloseTimer?.invalidate()
         autoCloseTimer = nil
         panel?.orderOut(nil)
@@ -103,6 +144,7 @@ final class TextTranslationWindowController: NSObject {
         panel = nil
         followUpSession?.end()
         followUpSession = nil
+        state = .loading
     }
 
     var isVisible: Bool { panel?.isVisible ?? false }
@@ -118,13 +160,12 @@ private final class TextResultPanel: NSPanel {
 /// 文本翻译浮窗内容
 struct TextTranslationView: View {
     enum State {
-        case loading(String)
+        case loading
         case error(String, String?)
         case result(TranslationDispatcher.TextResult, Language, TranslationFollowUpSession)
     }
 
-    let state: State
-    let onClose: () -> Void
+    @ObservedObject var controller: TextTranslationWindowController
 
     @State private var showCopied = false
     @State private var copiedLabel = ""
@@ -140,7 +181,19 @@ struct TextTranslationView: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button { onClose() } label: { Image(systemName: "xmark") }
+                if controller.canChooseTarget {
+                    Picker("目标语言", selection: Binding(
+                        get: { controller.targetOverride }, set: controller.chooseTarget
+                    )) {
+                        Text("自动").tag(nil as Language?)
+                        ForEach(Language.allCases) { language in
+                            Text(language.displayName).tag(Optional(language))
+                        }
+                    }
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+                Button { controller.close() } label: { Image(systemName: "xmark") }
                     .buttonStyle(.plain)
                     .font(.system(size: 11))
             }
@@ -151,11 +204,11 @@ struct TextTranslationView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    switch state {
-                    case .loading(let msg):
+                    switch controller.state {
+                    case .loading:
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
-                            Text(msg).font(.system(size: 12)).foregroundStyle(.secondary)
+                            Text("正在翻译…").font(.system(size: 12)).foregroundStyle(.secondary)
                         }
                         .frame(maxWidth: .infinity, minHeight: 80)
 

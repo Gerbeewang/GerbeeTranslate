@@ -212,18 +212,20 @@ enum Language: String, Codable, CaseIterable, Identifiable {
     }
 
     static func containsChinese(_ text: String) -> Bool {
+        var hasHan = false
         for scalar in text.unicodeScalars {
             switch scalar.value {
-            case 0x4E00...0x9FFF,   // CJK 统一表意文字
-                 0x3400...0x4DBF,   // CJK 扩展 A
-                 0xF900...0xFAFF,   // CJK 兼容表意文字
-                 0x3000...0x303F,   // CJK 标点
-                 0xFF00...0xFFEF:   // 全角形式
-                return true
-            default: continue
+            case 0x3041...0x3096, 0x30A1...0x30FA, 0xFF66...0xFF9F, // kana
+                 0x1100...0x11FF, 0x3131...0x318E, 0xAC00...0xD7A3: // Hangul
+                return false
+            case 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xF900...0xFAFF,
+                 0x20000...0x2FA1F, 0x30000...0x323AF:
+                hasHan = true
+            default:
+                continue
             }
         }
-        return false
+        return hasHan
     }
 }
 

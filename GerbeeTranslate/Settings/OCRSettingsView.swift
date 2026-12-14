@@ -9,8 +9,6 @@ struct OCRSettingsView: View {
     @State private var showImporter = false
     @State private var importMessage: String?
     @State private var showImportError = false
-    @State private var downloadingID: String?
-    @State private var selectedCatalog: CatalogModel?
     @State private var showGreekNote = false
 
     var body: some View {
@@ -77,9 +75,8 @@ struct OCRSettingsView: View {
                 } else {
                     ForEach(registry.models) { model in
                         InstalledOCRRow(model: model,
-                                        isSelected: model.id == registry.selectedModelID) {
-                            Task { await service.restart() }
-                        } onDelete: {
+                                        isSelected: model.id == registry.selectedModelID,
+                                        canSelect: model.isComplete && registry.resolvedDetector(for: model) != nil) {
                             deleteModel(model)
                         }
                     }
@@ -89,7 +86,7 @@ struct OCRSettingsView: View {
             Section("推荐模型与下载中心") {
                 ForEach(OCRCatalog.models) { model in
                     CatalogOCRRow(model: model,
-                                  isInstalled: registry.models.contains { $0.name == model.name },
+                                  isInstalled: registry.isInstalled(model),
                                   isDownloading: downloads.isDownloading(modelID: model.id)) {
                         download(model)
                     }
@@ -139,7 +136,7 @@ struct OCRSettingsView: View {
                       allowsMultipleSelection: false) { result in
             handleImport(result)
         }
-        .alert("导入失败", isPresented: $showImportError) {
+        .alert("模型操作失败", isPresented: $showImportError) {
             Button("好", role: .cancel) {}
         } message: {
             Text(importMessage ?? "")
@@ -154,19 +151,15 @@ struct OCRSettingsView: View {
 
     private func download(_ model: CatalogModel) {
         guard !downloads.isDownloading(modelID: model.id) else { return }
-        downloadingID = model.id
         Task {
-            let dir = AppPaths.ocrModels.appendingPathComponent(model.name.replacingOccurrences(of: " ", with: "-"),
-                                                                 isDirectory: true)
-            let ok = await downloads.downloadOCR(model: model, to: dir)
-            downloadingID = nil
-            if ok {
-                // 下载完成后自动从 inference.yml 提取字典并注册
-                if let installed = try? OCRModelRegistry.inspect(directory: dir) {
-                    registry.register(installed)
-                    AppPaths.log("OCR model installed: \(installed.name)")
-                }
-                registry.scanDisk()
+            let dir = AppPaths.ocrModels.appendingPathComponent(model.directoryName, isDirectory: true)
+            guard await downloads.download(model: model, to: dir) else { return }
+            do {
+                try registry.registerDownload(model, directory: dir)
+                AppPaths.log("OCR model installed: \(model.name)")
+            } catch {
+                importMessage = error.localizedDescription
+                showImportError = true
             }
         }
     }
@@ -219,7 +212,7 @@ struct OCRSettingsView: View {
 struct InstalledOCRRow: View {
     let model: InstalledOCRModel
     let isSelected: Bool
-    let onSelect: () -> Void
+    let canSelect: Bool
     let onDelete: () -> Void
     @State private var showDeleteConfirm = false
 
@@ -240,6 +233,10 @@ struct InstalledOCRRow: View {
                         Text("文件不完整")
                             .font(.system(size: 10))
                             .foregroundStyle(.orange)
+                    } else if !canSelect {
+                        Text("需安装完整模型")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.orange)
                     }
                 }
                 Text(model.languages.joined(separator: "、"))
@@ -256,10 +253,9 @@ struct InstalledOCRRow: View {
                 .foregroundStyle(.secondary)
             }
             Spacer()
-            if !isSelected && model.isComplete {
+            if !isSelected && canSelect {
                 Button("使用") {
                     OCRModelRegistry.shared.selectedModelID = model.id
-                    onSelect()
                 }
                 .controlSize(.small)
             }
@@ -361,6 +357,10 @@ struct DownloadRow: View {
                     Text("已取消").font(.system(size: 11)).foregroundStyle(.secondary)
                 case .waiting:
                     Text("等待中").font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+                if task.isActive {
+                    Button("取消") { task.cancel() }
+                        .controlSize(.small)
                 }
             }
             if task.state == .downloading {

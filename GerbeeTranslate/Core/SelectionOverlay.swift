@@ -15,7 +15,7 @@ struct SelectionResult: @unchecked Sendable {
 final class SelectionOverlayController: NSObject {
     static let shared = SelectionOverlayController()
 
-    private var windows: [NSWindow] = []
+    private var windows: [SelectionWindow] = []
     private var completion: ((SelectionResult?) -> Void)?
     private var frontmostSnapshot: AppContextDetector.Snapshot?
     private var isActive = false
@@ -41,18 +41,25 @@ final class SelectionOverlayController: NSObject {
         }
         // 非激活面板只接管框选所需的键盘输入，不激活本应用或切回设置窗口所在 Space。
         // 多屏时只让鼠标所在屏幕成为 key，避免后创建的副屏抢走 Esc / 工具栏输入。
-        if let activeWindow = windows.first(where: { $0.frame.contains(pointer) }) ?? windows.first {
-            activeWindow.makeKeyAndOrderFront(nil)
-            activeWindow.makeFirstResponder(activeWindow.contentView)
-            AppPaths.log("selection ready sourcePID=\(frontmost.pid) frontmostPID=\(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0) keyWindow=\(activeWindow.windowNumber) isOnActiveSpace=\(activeWindow.isOnActiveSpace) level=\(activeWindow.level.rawValue) collectionBehavior=\(activeWindow.collectionBehavior.rawValue)")
+        guard let activeWindow = windows.first(where: { $0.frame.contains(pointer) }) ?? windows.first else {
+            cancel()
+            return
         }
+        activeWindow.makeKeyAndOrderFront(nil)
+        activeWindow.makeFirstResponder(activeWindow.contentView)
+        AppPaths.log("selection ready sourcePID=\(frontmost.pid) frontmostPID=\(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0) keyWindow=\(activeWindow.windowNumber) isOnActiveSpace=\(activeWindow.isOnActiveSpace) level=\(activeWindow.level.rawValue) collectionBehavior=\(activeWindow.collectionBehavior.rawValue)")
     }
 
     private func finish(_ result: SelectionResult?) {
         guard isActive else { return }
         isActive = false
-        for w in windows { w.orderOut(nil); w.close() }
+        for window in windows {
+            window.onComplete = nil
+            window.orderOut(nil)
+            window.close()
+        }
         windows.removeAll()
+        frontmostSnapshot = nil
         let cb = completion
         completion = nil
         cb?(result)
@@ -238,13 +245,22 @@ final class SelectionOverlayView: NSView {
 
     override func mouseDragged(with event: NSEvent) {
         guard isDragging else { return }
-        currentPoint = convert(event.locationInWindow, from: nil)
+        currentPoint = boundedPoint(for: event)
         needsDisplay = true
     }
 
+    private func boundedPoint(for event: NSEvent) -> CGPoint {
+        let p = convert(event.locationInWindow, from: nil)
+        return CGPoint(x: min(max(p.x, bounds.minX), bounds.maxX),
+                       y: min(max(p.y, bounds.minY), bounds.maxY))
+    }
+
     override func mouseUp(with event: NSEvent) {
-        guard isDragging, let s = startPoint, let c = currentPoint else { return }
+        guard isDragging, let s = startPoint else { return }
         isDragging = false
+        let c = boundedPoint(for: event)
+        currentPoint = c
+        needsDisplay = true
         let rect = selectionRect(from: s, to: c)
         guard rect.width >= 8, rect.height >= 8 else {
             // 选区太小：重新开始
@@ -257,9 +273,8 @@ final class SelectionOverlayView: NSView {
         showToolbar(for: rect)
     }
 
-    private func showToolbar(for rect: CGRect) {
-        removeToolbar()
-        let size = NSSize(width: 440, height: 100)
+    static func toolbarFrame(for rect: CGRect, in bounds: CGRect) -> CGRect {
+        let size = NSSize(width: min(440, bounds.width - 16), height: 100)
         var origin = CGPoint(x: rect.midX - size.width / 2,
                              y: rect.minY - size.height - 12)
         // 空间不足则放到选区上方
@@ -267,7 +282,13 @@ final class SelectionOverlayView: NSView {
             origin.y = rect.maxY + 12
         }
         origin.x = max(bounds.minX + 8, min(origin.x, bounds.maxX - size.width - 8))
+        // 近全屏框选时上下都放不下，工具栏放在屏内，确认后再移除并截图。
+        origin.y = max(bounds.minY + 8, min(origin.y, bounds.maxY - size.height - 8))
+        return CGRect(origin: origin, size: size)
+    }
 
+    private func showToolbar(for rect: CGRect) {
+        removeToolbar()
         let hosting = ToolbarHostingView(rootView: LanguageToolbarView(
             onConfirm: { [weak self] in
                 guard let self else { return }
@@ -275,14 +296,13 @@ final class SelectionOverlayView: NSView {
                 self.onComplete?(rect)
             },
             onCancel: { [weak self] in
-                guard let self else { return }
-                self.removeToolbar()
-                self.startPoint = nil
-                self.currentPoint = nil
-                self.needsDisplay = true
+                self?.onComplete?(nil)
             }
         ))
-        hosting.frame = NSRect(origin: origin, size: size)
+        let visible = targetScreen.map {
+            $0.visibleFrame.offsetBy(dx: -$0.frame.minX, dy: -$0.frame.minY)
+        } ?? bounds
+        hosting.frame = Self.toolbarFrame(for: rect, in: visible)
         addSubview(hosting)
         toolbarView = hosting
         window?.makeFirstResponder(hosting)
@@ -315,13 +335,18 @@ struct LanguageToolbarView: View {
             HStack(spacing: 10) {
                 // 目标语言
                 Menu {
+                    Button { prefs.userPickedLanguage = false } label: {
+                        Text("自动选择")
+                        if !prefs.userPickedLanguage { Image(systemName: "checkmark") }
+                    }
+                    Divider()
                     ForEach(Language.allCases) { lang in
                         Button {
                             prefs.setTarget(lang, byUser: true)
                         } label: {
                             HStack {
                                 Text(lang.displayName)
-                                if prefs.targetLanguage == lang {
+                                if prefs.userPickedLanguage && prefs.targetLanguage == lang {
                                     Image(systemName: "checkmark")
                                 }
                             }
@@ -330,7 +355,7 @@ struct LanguageToolbarView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "character.bubble")
-                        Text(prefs.targetLanguage.displayName)
+                        Text(prefs.userPickedLanguage ? prefs.targetLanguage.displayName : "自动选择")
                             .fontWeight(.medium)
                     }
                     .font(.system(size: 13))
@@ -340,6 +365,7 @@ struct LanguageToolbarView: View {
                     .cornerRadius(7)
                 }
                 .menuStyle(.borderlessButton)
+                .accessibilityLabel("目标语言")
                 .fixedSize()
 
                 // 翻译引擎
@@ -376,7 +402,8 @@ struct LanguageToolbarView: View {
                     .cornerRadius(7)
                 }
                 .menuStyle(.borderlessButton)
-                .fixedSize()
+                .frame(maxWidth: 130)
+                .help(prefs.contextOverrideLabel)
             }
 
             HStack(spacing: 10) {

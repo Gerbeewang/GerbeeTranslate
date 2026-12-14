@@ -61,7 +61,6 @@ enum PromptBuilder {
                                  target: Language,
                                  promptContext: PromptContext,
                                  includeContext: Bool,
-                                 maxContextChars: Int,
                                  referenceLines: [String] = []) -> String {
         var payload: [String: Any] = [:]
 
@@ -98,14 +97,7 @@ enum PromptBuilder {
         ]
 
         // OCR 文字块：保留唯一 ID 与阅读顺序
-        var blocks: [[String: Any]] = []
-        var budget = maxContextChars
-        for line in lines.sorted(by: { $0.id < $1.id }) {
-            guard budget > 0 else { break }
-            let text = String(line.text.prefix(max(1, budget)))
-            blocks.append(["id": line.id, "text": text])
-            budget -= text.count
-        }
+        let blocks: [[String: Any]] = lines.map { ["id": $0.id, "text": $0.text] }
         payload["ocr_context"] = ["blocks": blocks]
         if !referenceLines.isEmpty {
             var remaining = 800

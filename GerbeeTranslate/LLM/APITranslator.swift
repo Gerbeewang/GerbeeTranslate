@@ -72,6 +72,10 @@ final class APITranslator: Sendable {
             throw APIError.http(http.statusCode, text)
         }
 
+        return try Self.responseText(data)
+    }
+
+    private static func responseText(_ data: Data) throws -> String {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw APIError.badResponse(String(data: data.prefix(300), encoding: .utf8) ?? "")
         }
@@ -108,8 +112,8 @@ final class APITranslator: Sendable {
         urlReq.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         let body: [String: Any] = [
             "model": config.modelID,
-            "messages": [["role": "user", "content": "ping"]],
-            "max_tokens": 8,
+            "messages": [["role": "user", "content": "Reply with OK."]],
+            "max_tokens": 128,
             "stream": false,
         ]
         urlReq.httpBody = try? JSONSerialization.data(withJSONObject: body, options: [])
@@ -119,6 +123,10 @@ final class APITranslator: Sendable {
                 let text = String(data: data, encoding: .utf8) ?? ""
                 return .failure(APIError.http(http.statusCode, text))
             }
+            let content = try Self.responseText(data)
+            guard !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return .failure(APIError.empty)
+            }
             return .success("连接成功（HTTP \((response as? HTTPURLResponse)?.statusCode ?? 200)）")
         } catch {
             return .failure(error)
@@ -127,12 +135,7 @@ final class APITranslator: Sendable {
 
     /// 获取模型列表（部分服务端支持）
     func listModels(config: APIConfig, apiKey: String?) async -> [String] {
-        var s = config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        while s.hasSuffix("/") { s.removeLast() }
-        if s.hasSuffix("/chat/completions") {
-            s = String(s.dropLast("/chat/completions".count))
-        }
-        guard let url = URL(string: s + "/models") else { return [] }
+        guard let url = config.modelsEndpoint else { return [] }
         var req = URLRequest(url: url)
         req.timeoutInterval = 20
         let key = apiKey ?? config.apiKey ?? ""

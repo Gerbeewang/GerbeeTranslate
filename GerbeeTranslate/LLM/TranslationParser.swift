@@ -18,7 +18,7 @@ enum TranslationParser {
     }
 
     /// 从模型输出中提取并解析翻译结果
-    static func parse(_ raw: String, expectedIDs: [Int]) -> ParseResult {
+    static func parse(_ raw: String, expectedIDs: [Int], sourceTexts: [Int: String] = [:]) -> ParseResult {
         var warnings: [String] = []
         var result: [Int: String] = [:]
 
@@ -26,9 +26,9 @@ enum TranslationParser {
         var text = stripThinking(raw)
         text = stripCodeFence(text)
 
-        // 2) 提取最外层 JSON 对象
-        guard let jsonText = extractJSONObject(text) ?? extractJSONObject(raw) else {
-            warnings.append("未找到 JSON 对象")
+        // 2) 只从正文提取结果，避免将思考过程中的示例当成译文。
+        guard let jsonText = extractJSONObject(text) else {
+            warnings.append("未找到 JSON 对象或数组")
             return ParseResult(translations: [:], warnings: warnings, missingIDs: expectedIDs)
         }
 
@@ -42,27 +42,13 @@ enum TranslationParser {
             obj = try? JSONSerialization.jsonObject(with: data)
             if obj != nil { warnings.append("JSON 格式有误，已自动修复") }
         }
-        guard let dict = obj as? [String: Any] else {
+        guard let obj else {
             warnings.append("JSON 解析失败")
             return ParseResult(translations: [:], warnings: warnings, missingIDs: expectedIDs)
         }
 
-        // 4) 提取 translations 数组（兼容多种字段名与结构）
-        var items: [[String: Any]] = []
-        for key in ["translations", "translation", "items", "results", "data"] {
-            if let arr = dict[key] as? [[String: Any]] {
-                items = arr
-                break
-            }
-        }
-        if items.isEmpty, let arr = dict["translations"] as? [Any] {
-            items = arr.compactMap { $0 as? [String: Any] }
-        }
-        // 兼容直接返回数组的情况
-        if items.isEmpty, let arr = obj as? [[String: Any]] {
-            items = arr
-        }
-
+        // 4) 提取带编号的译文条目，允许数组中夹杂无效条目。
+        let (items, usesInputFormat) = translationItems(in: obj)
         guard !items.isEmpty else {
             warnings.append("未找到 translations 数组")
             return ParseResult(translations: [:], warnings: warnings, missingIDs: expectedIDs)
@@ -72,13 +58,7 @@ enum TranslationParser {
         let expected = Set(expectedIDs)
         var seen = Set<Int>()
         for (index, item) in items.enumerated() {
-            // ID 可能是 Int、Double 或 String
-            var id: Int?
-            if let v = item["id"] as? Int { id = v }
-            else if let v = item["id"] as? Double { id = Int(v) }
-            else if let v = item["id"] as? String, let parsed = Int(v.trimmingCharacters(in: .whitespaces)) { id = parsed }
-
-            guard let validID = id else {
+            guard let validID = translationID(item["id"]) else {
                 warnings.append("第 \(index + 1) 条缺少有效 ID，已丢弃")
                 continue
             }
@@ -109,6 +89,14 @@ enum TranslationParser {
                 warnings.append("ID \(validID) 译文为空")
                 continue
             }
+            // 部分模型沿用输入的 ocr_context.blocks 结构。仅接收确实改写了原文的条目。
+            if usesInputFormat {
+                guard let source = sourceTexts[validID],
+                      source.filter({ !$0.isWhitespace }) != cleaned.filter({ !$0.isWhitespace }) else {
+                    warnings.append("ID \(validID) 无法确认已翻译，已丢弃")
+                    continue
+                }
+            }
             result[validID] = cleaned
             seen.insert(validID)
         }
@@ -118,6 +106,32 @@ enum TranslationParser {
             warnings.append("缺少 \(missing.count) 条译文（ID: \(missing.prefix(8).map(String.init).joined(separator: ","))\(missing.count > 8 ? "…" : "")）")
         }
         return ParseResult(translations: result, warnings: warnings, missingIDs: missing)
+    }
+
+    private static func translationItems(in json: Any) -> (items: [[String: Any]], usesInputFormat: Bool) {
+        if let array = json as? [Any] {
+            return (array.compactMap { $0 as? [String: Any] }, false)
+        }
+        guard let object = json as? [String: Any] else { return ([], false) }
+        for key in ["translations", "translation", "items", "results", "data"] {
+            guard let array = object[key] as? [Any] else { continue }
+            let items = array.compactMap { $0 as? [String: Any] }
+            if !items.isEmpty { return (items, false) }
+        }
+        if let context = object["ocr_context"] as? [String: Any],
+           let blocks = context["blocks"] as? [Any] {
+            return (blocks.compactMap { $0 as? [String: Any] }, true)
+        }
+        return (object["id"] == nil ? [] : [object], false)
+    }
+
+    private static func translationID(_ value: Any?) -> Int? {
+        if let text = value as? String {
+            return Int(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        // JSONSerialization 将布尔值也桥接为 NSNumber，不能把 true 当成第 1 行。
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        return Int(exactly: number)
     }
 
     // MARK: - 文本清理
@@ -152,10 +166,11 @@ enum TranslationParser {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// 提取最外层 {...}（正确处理字符串内的花括号与转义）
+    /// 提取最外层对象或数组，忽略正文前的 [说明] 和字符串中的括号。
     static func extractJSONObject(_ s: String) -> String? {
         var depth = 0
         var start: String.Index?
+        var containsObject = false
         var inString = false
         var escaped = false
         for i in s.indices {
@@ -166,16 +181,16 @@ enum TranslationParser {
                 if c == "\"" { inString = false }
                 continue
             }
-            if c == "\"" { inString = true; continue }
-            if c == "{" {
+            if c == "\"" && depth > 0 { inString = true; continue }
+            if c == "{" || c == "[" {
                 if depth == 0 { start = i }
+                if c == "{" { containsObject = true }
                 depth += 1
-            } else if c == "}" {
+            } else if depth > 0 && (c == "}" || c == "]") {
                 depth -= 1
-                if depth == 0, let st = start {
+                if depth == 0, containsObject, let st = start {
                     return String(s[st...i])
                 }
-                if depth < 0 { depth = 0 }
             }
         }
         // 未闭合：返回从起始到末尾（可能截断）

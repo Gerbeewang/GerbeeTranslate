@@ -32,10 +32,22 @@ struct InstalledOCRModel: Codable, Identifiable, Hashable {
         case recognizer
     }
 
+    static func hasIncompleteDownload(in directory: URL) -> Bool {
+        FileManager.default.fileExists(atPath: directory.appendingPathComponent(".incomplete").path)
+    }
+
+    var hasIncompleteDownload: Bool {
+        Self.hasIncompleteDownload(in: URL(fileURLWithPath: directory))
+    }
+
     var isComplete: Bool {
-        FileManager.default.fileExists(atPath: recognizerPath) &&
-        FileManager.default.fileExists(atPath: dictionaryPath) &&
-        (kind == .recognizer || (detectorPath.map { FileManager.default.fileExists(atPath: $0) } ?? false))
+        func hasContent(_ path: String) -> Bool {
+            let url = URL(fileURLWithPath: path)
+            let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            return info?.isRegularFile == true && (info?.fileSize ?? 0) > 0
+        }
+        return !hasIncompleteDownload && hasContent(recognizerPath) && hasContent(dictionaryPath)
+            && (kind == .recognizer || detectorPath.map(hasContent) == true)
     }
 }
 
@@ -60,7 +72,14 @@ final class OCRModelRegistry: ObservableObject {
     }
 
     var selectedModel: InstalledOCRModel? {
-        models.first { $0.id == selectedModelID && $0.isComplete }
+        models.first { $0.id == selectedModelID && $0.isComplete && resolvedDetector(for: $0) != nil }
+    }
+
+    func isInstalled(_ catalog: CatalogModel) -> Bool {
+        models.contains {
+            ($0.id == catalog.directoryName || $0.id == catalog.id || $0.name == catalog.name)
+                && $0.isComplete && ($0.kind == .full || catalog.kind == .ocrRecognizer)
+        }
     }
 
     /// 当前可用的识别器列表（含引用了已安装检测模型的扩展包）
@@ -88,7 +107,6 @@ final class OCRModelRegistry: ObservableObject {
     // MARK: - 持久化
 
     func load() {
-        let fm = FileManager.default
         // 必须与 save() 的编码策略一致：注册表中的 installedAt 是 ISO8601 字符串，
         // 默认的 .deferredToDate 无法解析，会导致解码失败并跳过自动选中。
         let decoder = JSONDecoder()
@@ -97,19 +115,17 @@ final class OCRModelRegistry: ObservableObject {
               let decoded = try? decoder.decode([InstalledOCRModel].self, from: data) else {
             models = []
             scanDisk()
-            autoSelectIfNeeded()
             return
         }
-        // 只保留磁盘上仍然存在且完整的模型
-        models = decoded.filter { fm.fileExists(atPath: $0.directory) }
+        models = decoded
         scanDisk()
-        autoSelectIfNeeded()
     }
 
     /// 若当前选中的模型不可用，自动选中第一个完整可用的模型
     private func autoSelectIfNeeded() {
-        if !models.contains(where: { $0.id == selectedModelID && $0.isComplete }) {
-            selectedModelID = models.first(where: { $0.isComplete })?.id ?? ""
+        let available = usableModels
+        if !available.contains(where: { $0.id == selectedModelID }) {
+            selectedModelID = available.first { $0.kind == .full }?.id ?? ""
         }
     }
 
@@ -125,11 +141,15 @@ final class OCRModelRegistry: ObservableObject {
 
     /// 扫描 OCRModels 目录，自动注册未登记的模型文件夹
     func scanDisk() {
+        defer { autoSelectIfNeeded() }
         let fm = FileManager.default
+        // 修复下载也会写入标记，已登记的旧记录不能绕过未完成检查。
+        let before = models.count
+        models.removeAll { $0.hasIncompleteDownload || !fm.fileExists(atPath: $0.directory) }
         guard let dirs = try? fm.contentsOfDirectory(at: AppPaths.ocrModels,
                                                     includingPropertiesForKeys: [.isDirectoryKey],
                                                     options: [.skipsHiddenFiles]) else { return }
-        var changed = false
+        var changed = models.count != before
         for dir in dirs {
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else { continue }
@@ -170,8 +190,15 @@ final class OCRModelRegistry: ObservableObject {
         }
     }
 
+    private static func checkDownloadStatus(in directory: URL) throws {
+        if InstalledOCRModel.hasIncompleteDownload(in: directory) {
+            throw ImportError.invalidPackage("模型下载未完成，请先继续下载")
+        }
+    }
+
     /// 检查一个模型目录并生成记录（不复制）
     static func inspect(directory: URL) throws -> InstalledOCRModel {
+        try checkDownloadStatus(in: directory)
         let fm = FileManager.default
         let files = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey],
                                                 options: [.skipsHiddenFiles])) ?? []
@@ -195,9 +222,12 @@ final class OCRModelRegistry: ObservableObject {
 
         // 字典：优先 dict.txt，其次从 inference.yml 提取
         var dict = files.first { $0.lastPathComponent.lowercased().contains("dict") && $0.pathExtension == "txt" }
-        let yml = files.first { $0.pathExtension.lowercased() == "yml" || $0.pathExtension.lowercased() == "yaml" }
-        if dict == nil, let yml {
-            dict = try? extractDictionary(from: yml, to: directory.appendingPathComponent("dict.txt"))
+        let configs = files.filter { ["yml", "yaml"].contains($0.pathExtension.lowercased()) }
+        let recYml = configs.first { $0.lastPathComponent.lowercased().contains("rec") }
+            ?? configs.first { $0.deletingPathExtension().lastPathComponent.lowercased() == "inference" }
+            ?? configs.first { !$0.lastPathComponent.lowercased().contains("det") }
+        if dict == nil, let recYml {
+            dict = try extractDictionary(from: recYml, to: directory.appendingPathComponent("dict.txt"))
         }
         guard let dictionary = dict else { throw ImportError.missingDictionary }
 
@@ -227,26 +257,21 @@ final class OCRModelRegistry: ObservableObject {
         var detUnclipRatio = 1.4
         var recHeight = 48
         var recMaxWidth = 320
-        if let detYml = files.first(where: {
-            $0.pathExtension.lowercased() == "yml" && $0.lastPathComponent.lowercased().contains("det")
-        }) ?? yml {
+        if let detYml = configs.first(where: { $0.lastPathComponent.lowercased().contains("det") }) ?? recYml {
             let params = parseInferenceYML(detYml)
-            if let v = params["limit_side_len"] { detLimitSideLen = Int(v) }
+            if let v = params["limit_side_len"], let side = Int(exactly: v), side > 0 { detLimitSideLen = side }
             if let v = params["limit_type_max"] { detLimitType = v > 0.5 ? "max" : "min" }
             if let v = params["thresh"] { detThresh = v }
             if let v = params["box_thresh"] { detBoxThresh = v }
             if let v = params["unclip_ratio"] { detUnclipRatio = v }
         }
-        if let recYml = files.first(where: {
-            $0.pathExtension.lowercased() == "yml" && $0.lastPathComponent.lowercased().contains("rec")
-        }) {
+        if let recYml {
             let params = parseInferenceYML(recYml)
-            if let v = params["image_shape_h"] { recHeight = Int(v) }
-            if let v = params["image_shape_w"] { recMaxWidth = Int(v) }
+            if let v = params["image_shape_h"], let height = Int(exactly: v), height > 0 { recHeight = height }
+            if let v = params["image_shape_w"], let width = Int(exactly: v), width > 0 { recMaxWidth = width }
         }
 
         let kind: InstalledOCRModel.Kind = detector != nil ? .full : .recognizer
-        if kind == .recognizer && requiresDetector == nil { requiresDetector = nil }
 
         var size: Int64 = 0
         for f in files {
@@ -365,13 +390,15 @@ final class OCRModelRegistry: ObservableObject {
     func importModel(from url: URL) throws -> InstalledOCRModel {
         let fm = FileManager.default
         var sourceDir = url
-        var tempExtract: URL?
+        let work = AppPaths.ocrTemp.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: work) }
 
         if url.pathExtension.lowercased() == "gtocr" {
             // .gtocr 是目录型包；若为压缩包则解压
             var isDir: ObjCBool = false
             if fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue {
-                let extractDir = AppPaths.ocrTemp.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                let extractDir = work.appendingPathComponent("extract", isDirectory: true)
                 try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
                 let p = Process()
                 p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
@@ -381,9 +408,10 @@ final class OCRModelRegistry: ObservableObject {
                 guard p.terminationStatus == 0 else {
                     throw ImportError.invalidPackage("无法解压 .gtocr 包")
                 }
-                tempExtract = extractDir
                 // 若解压后只有一层目录，则进入该目录
-                let items = (try? fm.contentsOfDirectory(at: extractDir, includingPropertiesForKeys: nil)) ?? []
+                let items = try fm.contentsOfDirectory(at: extractDir, includingPropertiesForKeys: nil,
+                                                       options: [.skipsHiddenFiles])
+                    .filter { $0.lastPathComponent != "__MACOSX" }
                 if items.count == 1 {
                     var isD: ObjCBool = false
                     if fm.fileExists(atPath: items[0].path, isDirectory: &isD), isD.boolValue {
@@ -405,37 +433,33 @@ final class OCRModelRegistry: ObservableObject {
                 throw ImportError.notDirectory(url.path)
             }
         }
-        defer {
-            if let t = tempExtract { try? fm.removeItem(at: t) }
-        }
-
-        // 先检查源目录
-        let probe = try Self.inspect(directory: sourceDir)
-
-        // 目标目录
-        let destID = sanitizedID(probe.name.isEmpty ? sourceDir.lastPathComponent : probe.name)
-        let dest = AppPaths.ocrModels.appendingPathComponent(destID, isDirectory: true)
-        if fm.fileExists(atPath: dest.path) {
-            throw ImportError.alreadyExists(destID)
-        }
-        try fm.createDirectory(at: dest, withIntermediateDirectories: true)
-
-        // 复制全部文件
+        // 拷贝时跳过隐藏文件，必须在此之前检查下载标记。
+        try Self.checkDownloadStatus(in: sourceDir)
+        // 从只读来源导入时也能提取字典。通过检查后才将整个目录移入注册表。
+        let folderName = url.pathExtension.lowercased() == "gtocr"
+            ? url.deletingPathExtension().lastPathComponent : url.lastPathComponent
+        let staged = work.appendingPathComponent("staged").appendingPathComponent(folderName)
+        try fm.createDirectory(at: staged, withIntermediateDirectories: true)
         let items = try fm.contentsOfDirectory(at: sourceDir, includingPropertiesForKeys: nil,
                                                options: [.skipsHiddenFiles])
         for item in items {
-            let target = dest.appendingPathComponent(item.lastPathComponent)
+            let target = staged.appendingPathComponent(item.lastPathComponent)
             try fm.copyItem(at: item, to: target)
         }
-
-        // 重新检查目标目录并登记
-        var installed = try Self.inspect(directory: dest)
-        installed.id = destID
-        installed.installedAt = Date()
-        models.removeAll { $0.id == destID }
-        models.append(installed)
-        models.sort { $0.name < $1.name }
-        save()
+        let probe = try Self.inspect(directory: staged)
+        guard probe.isComplete else { throw ImportError.invalidPackage("模型文件为空或不完整") }
+        let destID = sanitizedID(probe.name.isEmpty ? sourceDir.lastPathComponent : probe.name)
+        let dest = AppPaths.ocrModels.appendingPathComponent(destID, isDirectory: true)
+        if fm.fileExists(atPath: dest.path) { throw ImportError.alreadyExists(destID) }
+        try fm.moveItem(at: staged, to: dest)
+        let installed: InstalledOCRModel
+        do {
+            installed = try Self.inspect(directory: dest)
+        } catch {
+            try? fm.removeItem(at: dest)
+            throw error
+        }
+        register(installed)
         AppPaths.log("OCR model imported: \(installed.name) (\(installed.kind.rawValue))")
         return installed
     }
@@ -461,17 +485,32 @@ final class OCRModelRegistry: ObservableObject {
             try fm.removeItem(atPath: model.directory)
         }
         models.removeAll { $0.id == model.id }
-        if selectedModelID == model.id {
-            selectedModelID = models.first(where: { $0.isComplete })?.id ?? ""
-        }
+        autoSelectIfNeeded()
         save()
     }
 
-    /// 登记一个已下载到 OCRModels 的模型
-    func register(_ model: InstalledOCRModel) {
+    func registerDownload(_ catalog: CatalogModel, directory: URL) throws {
+        try Self.checkDownloadStatus(in: directory)
+        // 旧版下载中断后可能遗留与当前识别器不匹配的字典。
+        if let config = catalog.files.first(where: { $0.filename == "rec.yml" }) {
+            _ = try Self.extractDictionary(from: directory.appendingPathComponent(config.filename),
+                                           to: directory.appendingPathComponent("dict.txt"))
+        }
+        var installed = try Self.inspect(directory: directory)
+        if catalog.kind == .ocrFull && installed.kind != .full { throw ImportError.missingDetector }
+        installed.name = catalog.name
+        installed.languages = catalog.languages
+        installed.license = catalog.license
+        installed.source = catalog.sourceRepo
+        installed.requiresDetector = OCRCatalog.models.first { $0.id == catalog.requiresDetector }?.directoryName
+        register(installed)
+    }
+
+    private func register(_ model: InstalledOCRModel) {
         models.removeAll { $0.id == model.id }
         models.append(model)
         models.sort { $0.name < $1.name }
+        autoSelectIfNeeded()
         save()
     }
 }

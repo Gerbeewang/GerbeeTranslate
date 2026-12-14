@@ -74,9 +74,9 @@ final class TextSelectionInput: ObservableObject {
             case .noPermission:
                 return "未获得辅助功能权限。请在「系统设置 → 隐私与安全性 → 辅助功能」中启用 GerbeeTranslate。"
             case .noSelection:
-                return "当前没有选中可读取的文字。如果要翻译图片或视频中的文字，请使用「截图区域翻译」。"
+                return "当前没有选中可读取的文字。"
             case .clipboardFailed:
-                return "无法通过复制获取选中文字。该应用可能不支持文本选择，可以使用「截图区域翻译」。"
+                return "没有复制到选中文字，请先选择要翻译的内容。"
             }
         }
     }
@@ -85,26 +85,33 @@ final class TextSelectionInput: ObservableObject {
     /// - Parameter frontmost: 截图前记录的前台应用（用于排除自身窗口）
     func fetchSelection(frontmost: AppContextDetector.Snapshot?) async throws -> SelectedTextResult {
         refreshPermission()
+        guard hasAccessibilityPermission else { throw FetchError.noPermission }
+        try Task.checkCancellation()
+        guard let sourcePID = frontmost?.pid ?? NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              sourcePID > 0 else { throw FetchError.noSelection }
+        func sourceIsActive() -> Bool {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == sourcePID
+        }
+        guard sourceIsActive() else { throw FetchError.noSelection }
 
         // 1) Accessibility API（首选）
-        if hasAccessibilityPermission {
-            if let r = fetchViaAccessibility(), !r.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                AppPaths.log("text mode: got \(r.text.count) chars via Accessibility API")
-                return r
-            }
+        if let result = fetchViaAccessibility() {
+            guard sourceIsActive() else { throw FetchError.noSelection }
+            AppPaths.log("text mode: got \(result.text.count) chars via Accessibility API")
+            return result
         }
 
         // 2) Cmd+C 备用方案
-        if allowClipboardFallback && hasAccessibilityPermission {
-            if let r = await fetchViaClipboard(), !r.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                AppPaths.log("text mode: got \(r.text.count) chars via clipboard fallback")
-                return r
-            }
+        guard allowClipboardFallback else { throw FetchError.noSelection }
+        let copied = await Self.copySelection(on: .general, sourceIsActive: sourceIsActive,
+                                              sendCopy: sendCopyKeystroke)
+        try Task.checkCancellation()
+        guard let text = copied, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw FetchError.clipboardFailed
         }
-
-        // 3) 都失败
-        if !hasAccessibilityPermission { throw FetchError.noPermission }
-        throw allowClipboardFallback ? FetchError.clipboardFailed : FetchError.noSelection
+        AppPaths.log("text mode: got \(text.count) chars via clipboard fallback")
+        return SelectedTextResult(text: text, contextText: nil, controlName: nil,
+                                  windowTitle: nil, method: .clipboard, selectionRect: nil)
     }
 
     // MARK: - Accessibility API
@@ -160,24 +167,18 @@ final class TextSelectionInput: ObservableObject {
 
         // 选中范围 + 附近文本
         var rangeRef: CFTypeRef?
+        var selectedRange: AXValue?
         if AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
-           let axValue = rangeRef {
-            var range = CFRange(location: 0, length: 0)
-            if AXValueGetValue(axValue as! AXValue, AXValueType(rawValue: kAXValueCFRangeType)!, &range) {
-                // 尝试获取整个文本值，截取选中文字前后各一段作为上下文
+           let rangeRef, CFGetTypeID(rangeRef) == AXValueGetTypeID() {
+            let value = rangeRef as! AXValue
+            var range = CFRange()
+            if AXValueGetValue(value, .cfRange, &range), range.location >= 0, range.length > 0,
+               range.length <= Int.max - range.location {
+                selectedRange = value
                 var valueRef: CFTypeRef?
                 if AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &valueRef) == .success,
-                   let full = valueRef as? String, full.count > text.count {
-                    let ns = full as NSString
-                    let loc = range.location
-                    let len = range.length
-                    guard loc + len <= ns.length else { return result }
-                    let before = NSRange(location: max(0, loc - 200), length: min(loc, 200))
-                    let after = NSRange(location: loc + len,
-                                        length: min(ns.length - (loc + len), 200))
-                    let ctx = (ns.substring(with: before) + " … " + ns.substring(with: after))
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !ctx.isEmpty { result.contextText = ctx }
+                   let full = valueRef as? String {
+                    result.contextText = Self.surroundingText(in: full, selection: range)
                 }
             }
         }
@@ -191,9 +192,23 @@ final class TextSelectionInput: ObservableObject {
         result.windowTitle = windowTitle(from: element)
 
         // 选区位置（用于浮窗定位）
-        result.selectionRect = selectionScreenRect(from: element)
+        result.selectionRect = selectionScreenRect(from: element, range: selectedRange)
 
         return result
+    }
+
+    static func surroundingText(in full: String, selection: CFRange) -> String? {
+        // AX 选区基于 UTF-16。控件的文字可能在两次查询间变化，先检查边界再切片。
+        let count = full.utf16.count
+        guard selection.location >= 0, selection.location <= count,
+              selection.length > 0, selection.length <= count - selection.location,
+              selection.length < count,
+              let range = Range(NSRange(location: selection.location, length: selection.length), in: full),
+              range.lowerBound.samePosition(in: full) != nil, range.upperBound.samePosition(in: full) != nil
+        else { return nil }
+        let before = full[..<range.lowerBound].suffix(200)
+        let after = full[range.upperBound...].prefix(200)
+        return "\(before) … \(after)".trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// 向上查找父级，收集附近文本作为上下文
@@ -250,20 +265,15 @@ final class TextSelectionInput: ObservableObject {
     }
 
     /// 获取选中文字在屏幕上的位置
-    private func selectionScreenRect(from element: AXUIElement) -> CGRect? {
-        var rangeRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
-              let rangeValue = rangeRef else { return nil }
-        var range = CFRange(location: 0, length: 0)
-        guard AXValueGetValue(rangeValue as! AXValue, .cfRange, &range) else { return nil }
-
+    private func selectionScreenRect(from element: AXUIElement, range: AXValue?) -> CGRect? {
         // 使用参数化属性获取选区边界
         var boundsRef: CFTypeRef?
-        let err = AXUIElementCopyParameterizedAttributeValue(
-            element, "AXSelectedTextMarkerRangeBounds" as CFString, rangeValue, &boundsRef)
-        if err == .success, let v = boundsRef {
+        if let range,
+           AXUIElementCopyParameterizedAttributeValue(element, kAXBoundsForRangeParameterizedAttribute as CFString,
+                                                      range, &boundsRef) == .success,
+           let v = boundsRef, CFGetTypeID(v) == AXValueGetTypeID() {
             var rect = CGRect.zero
-            if AXValueGetValue(v as! AXValue, AXValueType(rawValue: kAXValueCGRectType)!, &rect) {
+            if AXValueGetValue(v as! AXValue, .cgRect, &rect), !rect.isEmpty, !rect.isInfinite {
                 return rect
             }
         }
@@ -272,73 +282,69 @@ final class TextSelectionInput: ObservableObject {
         var sizeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
               AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
-              let pv = posRef, let sv = sizeRef else { return nil }
+              let pv = posRef, let sv = sizeRef,
+              CFGetTypeID(pv) == AXValueGetTypeID(), CFGetTypeID(sv) == AXValueGetTypeID() else { return nil }
         var point = CGPoint.zero
         var size = CGSize.zero
-        guard AXValueGetValue(pv as! AXValue, AXValueType(rawValue: kAXValueCGPointType)!, &point),
-              AXValueGetValue(sv as! AXValue, AXValueType(rawValue: kAXValueCGSizeType)!, &size) else { return nil }
+        guard AXValueGetValue(pv as! AXValue, .cgPoint, &point),
+              AXValueGetValue(sv as! AXValue, .cgSize, &size) else { return nil }
         return CGRect(origin: point, size: size)
     }
 
     // MARK: - Cmd+C 备用方案
 
-    /// 模拟 Cmd+C 获取选中文字，并尽可能恢复原剪贴板
-    private func fetchViaClipboard() async -> SelectedTextResult? {
-        let pb = NSPasteboard.general
-        // 1) 记录当前剪贴板内容
-        let changeCount = pb.changeCount
-        var saved: [NSPasteboard.PasteboardType: Data] = [:]
-        for type in pb.types ?? [] {
-            if let data = pb.data(forType: type) {
-                saved[type] = data
+    private static var pendingCopy: Task<String?, Never>?
+
+    static func copySelection(on pasteboard: NSPasteboard, sourceIsActive: @escaping @MainActor () -> Bool,
+                              sendCopy: () -> Bool) async -> String? {
+        // 连按快捷键时，上一轮必须先恢复剪贴板，新一轮才能备份并发送 Cmd+C。
+        while let previous = pendingCopy {
+            _ = await previous.value
+            if pendingCopy == previous { pendingCopy = nil }
+        }
+        guard !Task.isCancelled, sourceIsActive() else { return nil }
+        let originalCount = pasteboard.changeCount
+        guard let items = pasteboard.pasteboardItems else { return nil }
+        // 原始项目会在剪贴板更换所有者后失效，必须逐项保留数据和类型。
+        var saved: [NSPasteboardItem] = []
+        for item in items {
+            let backup = NSPasteboardItem()
+            for type in item.types {
+                guard let data = item.data(forType: type), backup.setData(data, forType: type) else { return nil }
             }
+            saved.append(backup)
         }
-        let savedString = pb.string(forType: .string)
+        guard !Task.isCancelled, sourceIsActive(), pasteboard.changeCount == originalCount,
+              sendCopy() else { return nil }
 
-        // 2) 发送 Cmd+C
-        guard sendCopyKeystroke() else { return nil }
-
-        // 3) 等待剪贴板变化（最多 0.6 秒）
-        var copied: String?
-        let deadline = Date().addingTimeInterval(0.6)
-        while Date() < deadline {
-            try? await Task.sleep(nanoseconds: 40_000_000)
-            if pb.changeCount != changeCount {
-                copied = pb.string(forType: .string)
-                break
+        // Cmd+C 已发出，即使翻译取消也要等本次复制结束并恢复原剪贴板。
+        let operation = Task { @MainActor () -> String? in
+            let expectedCount = originalCount &+ 1
+            let deadline = ContinuousClock.now + .milliseconds(720)
+            while pasteboard.changeCount == originalCount, ContinuousClock.now < deadline {
+                guard sourceIsActive() else { return nil }
+                try? await Task.sleep(for: .milliseconds(40))
             }
-        }
-        // 再等一小会儿，确保内容写入完成
-        if copied == nil {
-            try? await Task.sleep(nanoseconds: 120_000_000)
-            copied = pb.string(forType: .string)
-        }
-
-        guard let text = copied, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            // 剪贴板未变化 → 没有可复制的选中文字
-            restoreClipboard(saved, string: savedString)
-            return nil
-        }
-
-        // 4) 恢复原剪贴板
-        restoreClipboard(saved, string: savedString)
-
-        return SelectedTextResult(text: text, contextText: nil, controlName: nil,
-                                  windowTitle: nil, method: .clipboard, selectionRect: nil)
-    }
-
-    private func restoreClipboard(_ saved: [NSPasteboard.PasteboardType: Data], string: String?) {
-        let pb = NSPasteboard.general
-        guard !saved.isEmpty || string != nil else { return }
-        pb.clearContents()
-        // 优先恢复完整的多类型内容（图片、富文本等）
-        if !saved.isEmpty {
-            for (type, data) in saved {
-                pb.setData(data, forType: type)
+            guard sourceIsActive(), pasteboard.changeCount == expectedCount else { return nil }
+            var text = pasteboard.string(forType: .string)
+            if text == nil {
+                // 部分应用在声明剪贴板所有权之后才写入内容。
+                try? await Task.sleep(for: .milliseconds(120))
+                guard sourceIsActive(), pasteboard.changeCount == expectedCount else { return nil }
+                text = pasteboard.string(forType: .string)
             }
-        } else if let s = string {
-            pb.setString(s, forType: .string)
+            // 遇到第二次复制时保留较新的内容，不读取或覆盖它。
+            guard sourceIsActive(), pasteboard.changeCount == expectedCount else { return nil }
+            pasteboard.clearContents()
+            if !saved.isEmpty, !pasteboard.writeObjects(saved) {
+                AppPaths.log("text mode: could not restore clipboard")
+            }
+            return text
         }
+        pendingCopy = operation
+        let copied = await operation.value
+        if pendingCopy == operation { pendingCopy = nil }
+        return Task.isCancelled ? nil : copied
     }
 
     /// 发送 Cmd+C 按键事件

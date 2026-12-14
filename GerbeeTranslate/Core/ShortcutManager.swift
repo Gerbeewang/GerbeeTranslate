@@ -18,17 +18,18 @@ final class ShortcutManager: ObservableObject {
         let name: KeyboardShortcuts.Name
         let title: String
         let key: KeyboardShortcuts.Key
-        let oldKey: KeyboardShortcuts.Key?
+        let version2Key: KeyboardShortcuts.Key
+        let legacyKey: KeyboardShortcuts.Key?
     }
 
     static let bindings: [Binding] = [
-        Binding(name: .translateSelection, title: "翻译选中文字", key: .e, oldKey: .t),
-        Binding(name: .translateScreenshot, title: "截图区域翻译", key: .a, oldKey: .a),
-        Binding(name: .manualTranslation, title: "打开文本翻译输入框", key: .i, oldKey: .q),
-        Binding(name: .liveTranslation, title: "开始或停止实时翻译", key: .l, oldKey: .w),
-        Binding(name: .openChat, title: "打开 AI 对话", key: .j, oldKey: nil),
+        Binding(name: .translateSelection, title: "翻译选中文字", key: .w, version2Key: .e, legacyKey: .t),
+        Binding(name: .translateScreenshot, title: "截图区域翻译", key: .q, version2Key: .a, legacyKey: .a),
+        Binding(name: .manualTranslation, title: "打开文本翻译输入框", key: .i, version2Key: .i, legacyKey: .q),
+        Binding(name: .liveTranslation, title: "开始或停止实时翻译", key: .l, version2Key: .l, legacyKey: .w),
+        Binding(name: .openChat, title: "打开 AI 对话", key: .j, version2Key: .j, legacyKey: nil),
     ]
-    private static let modifiers: NSEvent.ModifierFlags = [.control, .shift, .command]
+    private static let modifiers: NSEvent.ModifierFlags = [.control, .shift]
     private static let unavailableKey = "shortcut.unavailableDefaults"
 
     private var accepted: [KeyboardShortcuts.Name: KeyboardShortcuts.Shortcut] = [:]
@@ -38,7 +39,7 @@ final class ShortcutManager: ObservableObject {
     }
 
     private init() {
-        unavailableDefaults = UserDefaults.standard.stringArray(forKey: Self.unavailableKey) ?? []
+        unavailableDefaults = []
         migrateDefaults()
         for binding in Self.bindings {
             accepted[binding.name] = KeyboardShortcuts.getShortcut(for: binding.name)
@@ -61,34 +62,49 @@ final class ShortcutManager: ObservableObject {
         }
     }
 
-    /// Replace the old Option-only defaults once. Keep user-chosen keys and cleared fields.
+    /// Only migrate known defaults. An empty recorder can also mean the user disabled it.
     private func migrateDefaults() {
         let defaults = UserDefaults.standard
         let versionKey = "shortcut.defaultLayoutVersion"
-        guard defaults.integer(forKey: versionKey) < 2 else { return }
-
-        KeyboardShortcuts.setShortcut(nil, for: .init("smartTranslate"))
-        defaults.removeObject(forKey: "shortcut.smartMode")
-        let hadPreviousLayout = defaults.bool(forKey: "shortcut.initialized.manualTranslation")
+        let version = defaults.integer(forKey: versionKey)
+        let unavailable = defaults.stringArray(forKey: Self.unavailableKey) ?? []
+        let hadLegacyLayout = defaults.bool(forKey: "shortcut.initialized.manualTranslation")
             || defaults.bool(forKey: "shortcut.initialized.liveTranslation")
+        if version < 2 {
+            KeyboardShortcuts.setShortcut(nil, for: .init("smartTranslate"))
+            defaults.removeObject(forKey: "shortcut.smartMode")
+        }
+        var conflicts: [String] = []
         for binding in Self.bindings {
-            let old = KeyboardShortcuts.getShortcut(for: binding.name)
-            if let old {
-                guard let oldKey = binding.oldKey, old == .init(oldKey, modifiers: .option) else { continue }
-                KeyboardShortcuts.setShortcut(nil, for: binding.name)
-            } else if binding.oldKey != nil && hadPreviousLayout {
-                continue
+            let current = KeyboardShortcuts.getShortcut(for: binding.name)
+            let needsDefault: Bool
+            if let current {
+                if version == 2 {
+                    needsDefault = current == .init(binding.version2Key, modifiers: [.control, .shift, .command])
+                } else {
+                    needsDefault = version < 2 && binding.legacyKey.map {
+                        current == .init($0, modifiers: .option)
+                    } == true
+                }
+            } else {
+                needsDefault = unavailable.contains(binding.title)
+                    || (version < 2 && (!hadLegacyLayout || binding.legacyKey == nil))
             }
 
-            let proposed = KeyboardShortcuts.Shortcut(binding.key, modifiers: Self.modifiers)
-            if owner(of: proposed, excluding: binding.name) == nil && Self.canRegister(proposed) {
-                KeyboardShortcuts.setShortcut(proposed, for: binding.name)
-            } else {
-                unavailableDefaults.append(binding.title)
-                AppPaths.log("shortcut unavailable action=\(binding.name.rawValue)")
+            if needsDefault {
+                let proposed = KeyboardShortcuts.Shortcut(binding.key, modifiers: Self.modifiers)
+                if owner(of: proposed, excluding: binding.name) == nil && Self.canRegister(proposed) {
+                    KeyboardShortcuts.setShortcut(proposed, for: binding.name)
+                    continue
+                }
+                // Keep the previous binding usable when the new default is already taken.
+                conflicts.append(binding.title)
+            } else if let current, !Self.canRegister(current) {
+                conflicts.append(binding.title)
             }
         }
-        defaults.set(2, forKey: versionKey)
+        unavailableDefaults = conflicts
+        if version < 3 { defaults.set(3, forKey: versionKey) }
     }
 
     func acceptChange(_ shortcut: KeyboardShortcuts.Shortcut?, for name: KeyboardShortcuts.Name) -> Bool {
@@ -138,7 +154,8 @@ final class ShortcutManager: ObservableObject {
                guard entry[kHISymbolicHotKeyEnabled] as? Bool == true,
                      let key = entry[kHISymbolicHotKeyCode] as? Int,
                      let flags = entry[kHISymbolicHotKeyModifiers] as? Int else { return false }
-               return shortcut == .init(carbonKeyCode: key, carbonModifiers: flags)
+               let modifiers = flags & Int(cmdKey | controlKey | optionKey | shiftKey)
+               return shortcut == .init(carbonKeyCode: key, carbonModifiers: modifiers)
            }) {
             return false
         }

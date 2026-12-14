@@ -12,11 +12,24 @@ enum Keychain {
             kSecAttrService as String: service,
             kSecAttrAccount as String: key,
         ]
-        SecItemDelete(query as CFDictionary)
+        let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status == errSecSuccess { return true }
+        guard status == errSecItemNotFound else { return false }
         var attrs = query
         attrs[kSecValueData as String] = data
         attrs[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
         return SecItemAdd(attrs as CFDictionary, nil) == errSecSuccess
+    }
+
+    // Rendering the settings list should not decrypt the secret or prompt for access.
+    static func contains(_ key: String) -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: key,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
     }
 
     static func get(_ key: String) -> String? {
@@ -72,16 +85,24 @@ struct APIConfig: Codable, Identifiable, Hashable {
     var keychainKey: String { "apikey.\(id.uuidString)" }
 
     var apiKey: String? { Keychain.get(keychainKey) }
-    var hasAPIKey: Bool { (apiKey ?? "").isEmpty == false }
+    var hasAPIKey: Bool { Keychain.contains(keychainKey) }
 
     /// 补全后的完整端点
-    var endpoint: URL? {
-        var s = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        while s.hasSuffix("/") { s.removeLast() }
-        if s.hasSuffix("/chat/completions") {
-            return URL(string: s)
+    var endpoint: URL? { url(for: "/chat/completions") }
+    var modelsEndpoint: URL? { url(for: "/models") }
+
+    private func url(for path: String) -> URL? {
+        guard var components = URLComponents(string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = components.scheme?.lowercased(), ["https", "http"].contains(scheme),
+              let host = components.host, !host.isEmpty, components.user == nil, components.password == nil else {
+            return nil
         }
-        return URL(string: s + "/chat/completions")
+        while components.path.hasSuffix("/") { components.path.removeLast() }
+        if components.path.hasSuffix("/chat/completions") {
+            components.path.removeLast("/chat/completions".count)
+        }
+        components.path += path
+        return components.url
     }
 }
 
@@ -90,7 +111,7 @@ struct APIConfig: Codable, Identifiable, Hashable {
 final class APIConfigStore: ObservableObject {
     static let shared = APIConfigStore()
 
-    @Published var configs: [APIConfig] = []
+    @Published private(set) var configs: [APIConfig] = []
 
     private init() { load() }
 
@@ -110,56 +131,48 @@ final class APIConfigStore: ObservableObject {
         configs = decoded
     }
 
-    func save() {
+    private func save(_ updated: [APIConfig], key: String? = nil, for config: APIConfig? = nil) throws {
         AppPaths.ensureDirectories()
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? enc.encode(configs) {
-            try? data.write(to: AppPaths.config.appendingPathComponent("api_configs.json"))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let url = AppPaths.config.appendingPathComponent("api_configs.json")
+        try encoder.encode(updated).write(to: url, options: .atomic)
+        if let config, let key, !key.isEmpty, !Keychain.set(key, for: config.keychainKey) {
+            try encoder.encode(configs).write(to: url, options: .atomic)
+            throw NSError(domain: "APIConfig", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "无法将 API Key 保存到钥匙串，请检查钥匙串访问权限。"
+            ])
         }
+        configs = updated
     }
 
-    func add(_ config: APIConfig, apiKey: String) {
-        var c = config
-        if configs.isEmpty { c.isDefault = true }
-        if c.isDefault {
-            for i in configs.indices { configs[i].isDefault = false }
+    func store(_ config: APIConfig, apiKey: String) throws {
+        var updated = configs
+        if let index = updated.firstIndex(where: { $0.id == config.id }) {
+            updated[index] = config
+        } else {
+            updated.append(config)
         }
-        configs.append(c)
-        if !apiKey.isEmpty { _ = Keychain.set(apiKey, for: c.keychainKey) }
-        save()
+        if config.isDefault {
+            for index in updated.indices { updated[index].isDefault = updated[index].id == config.id }
+        } else if !updated.contains(where: \.isDefault) {
+            updated[0].isDefault = true
+        }
+        try save(updated, key: apiKey, for: config)
     }
 
-    func update(_ config: APIConfig, apiKey: String?) {
-        guard let i = configs.firstIndex(where: { $0.id == config.id }) else { return }
-        var c = config
-        if c.isDefault {
-            for j in configs.indices { configs[j].isDefault = false }
+    func delete(_ config: APIConfig) throws {
+        var updated = configs.filter { $0.id != config.id }
+        if !updated.isEmpty && !updated.contains(where: \.isDefault) {
+            updated[0].isDefault = true
         }
-        configs[i] = c
-        if let key = apiKey, !key.isEmpty {
-            _ = Keychain.set(key, for: c.keychainKey)
-        }
-        save()
-    }
-
-    func delete(_ config: APIConfig) {
-        configs.removeAll { $0.id == config.id }
+        try save(updated)
         Keychain.delete(config.keychainKey)
-        if !configs.contains(where: \.isDefault), let first = configs.first {
-            configs[0].isDefault = true
-            _ = first
-        }
-        save()
     }
 
-    func setDefault(_ config: APIConfig) {
-        for i in configs.indices { configs[i].isDefault = (configs[i].id == config.id) }
-        save()
-    }
-
-    func setAPIKey(_ key: String, for config: APIConfig) {
-        _ = Keychain.set(key, for: config.keychainKey)
-        objectWillChange.send()
+    func setDefault(_ config: APIConfig) throws {
+        guard var selected = self.config(id: config.id) else { return }
+        selected.isDefault = true
+        try store(selected, apiKey: "")
     }
 }

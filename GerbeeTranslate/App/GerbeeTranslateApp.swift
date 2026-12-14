@@ -25,6 +25,7 @@ struct GerbeeTranslateApp: App {
                 }
             }
             CommandGroup(after: .appInfo) {
+                Button("检查更新…") { UpdateChecker.shared.check() }
                 Button("打开设置…") {
                     delegate.showSettings()
                 }
@@ -86,6 +87,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         _ = AppearanceStore.shared
 
         setupMenuBar()
+        applyIconSettings()
+        NotificationCenter.default.addObserver(self, selector: #selector(applyIconSettings),
+                                                name: .iconSettingsChanged, object: nil)
         checkPermissions()
     }
 
@@ -104,9 +108,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - 菜单栏
 
+    @objc private func applyIconSettings() {
+        let defaults = UserDefaults.standard
+        let hideDock = defaults.bool(forKey: "general.hideDockIcon")
+        let showMenu = defaults.object(forKey: "general.showMenuBarIcon") as? Bool ?? true
+        if hideDock && !showMenu { defaults.set(true, forKey: "general.showMenuBarIcon") }
+        statusItem?.isVisible = showMenu || hideDock
+        let policy: NSApplication.ActivationPolicy = hideDock ? .accessory : .regular
+        if NSApp.activationPolicy() != policy { NSApp.setActivationPolicy(policy) }
+    }
+
     private func setupMenuBar() {
-        let showMenuBar = UserDefaults.standard.object(forKey: "general.showMenuBarIcon") as? Bool ?? true
-        guard showMenuBar else { return }
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
@@ -131,6 +143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem(title: "清除截图译文", action: #selector(clearScreenshotTranslation), keyEquivalent: ""))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "设置…", action: #selector(showSettings), keyEquivalent: ","))
+        menu.addItem(NSMenuItem(title: "检查更新…", action: #selector(checkForUpdates), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "请作者喝杯咖啡", action: #selector(showCoffeeSupport), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "释放推理内存", action: #selector(releaseMemory), keyEquivalent: ""))
         menu.addItem(.separator())
@@ -180,6 +193,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.terminate(nil)
     }
 
+    @objc private func checkForUpdates() {
+        UpdateChecker.shared.check()
+    }
+
     @objc func showCoffeeSupport() {
         CoffeeSupportWindowController.shared.show()
     }
@@ -187,7 +204,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func showSettings() {
         NSApp.activate(ignoringOtherApps: true)
         // SwiftUI 的 Window scene 由系统管理，这里通过查找已有窗口并前置
-        for w in NSApp.windows where w.title == "GerbeeTranslate" || w.identifier?.rawValue.contains("settings") == true {
+        for w in NSApp.windows where w === settingsWindow || w.title == "GerbeeTranslate 设置" || w.identifier?.rawValue.contains("settings") == true {
+            if w.isMiniaturized { w.deminiaturize(nil) }
             w.makeKeyAndOrderFront(nil)
             return
         }
@@ -196,7 +214,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 640),
                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                          backing: .buffered, defer: false)
-        w.title = "GerbeeTranslate"
+        w.title = "GerbeeTranslate 设置"
+        w.isReleasedWhenClosed = false
+        w.contentMinSize = NSSize(width: 860, height: 600)
         w.titlebarAppearsTransparent = true
         w.contentView = hosting
         w.center()
@@ -207,7 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - 权限
 
     private func checkPermissions() {
-        // 首次启动时请求辅助功能权限（用于文本模式与全局快捷键）
+        // 实际读取选中文字时才请求辅助功能权限。
         if !AXIsProcessTrusted() {
             AppPaths.log("accessibility permission not granted yet")
         }

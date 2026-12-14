@@ -12,13 +12,13 @@ final class LiveTranslationController: ObservableObject {
     @Published private(set) var status = ""
     @Published private(set) var followUp: TranslationFollowUpSession?
     @Published var target: Language? {
-        didSet { if target != oldValue { resetPresentation() } }
+        didSet { if target != oldValue { updatePresentation(reset: true) } }
     }
     @Published var model: ModelSelection = .local(modelID: nil) {
         didSet {
             if model != oldValue {
                 updateModelHold()
-                resetPresentation()
+                updatePresentation(reset: true)
             }
         }
     }
@@ -48,7 +48,7 @@ final class LiveTranslationController: ObservableObject {
     private var recentScroll: (time: ContinuousClock.Instant, delta: CGFloat)?
     private var latest: Frame?
     private var departedContext: [String] = []
-    private var isFrameCurrent = false
+    @Published private var isFrameCurrent = false
     private var resolvedTarget: Language?
     private var cache: [CacheKey: String] = [:]
     private var cacheOrder: [CacheKey] = []
@@ -73,7 +73,7 @@ final class LiveTranslationController: ObservableObject {
     /// This shortcut also stops an existing session; there is never more than one region.
     func toggle() async {
         if isActive || isSelecting { stop(); return }
-        guard !TranslationFlowController.shared.isBusy else { return }
+        TranslationFlowController.shared.cancelCurrent()
         guard ScreenCapture.hasPermission() else {
             ScreenCapture.requestPermission()
             TextTranslationWindowController.shared.showError(
@@ -152,18 +152,20 @@ final class LiveTranslationController: ObservableObject {
                 due = clock.now
                 continue
             }
+            try? await clock.sleep(until: due)
+            guard isCurrent(id) else { return }
+            guard canMonitor else { continue }
+            let change = captureChange
+            let start = clock.now
             do {
-                try await clock.sleep(until: due)
-                guard isCurrent(id) else { return }
-                guard canMonitor else { continue }
-                let start = clock.now
-                try await readFrame(region, session: id)
+                try await readFrame(region, session: id, change: change)
                 failures = 0
                 let nextTick = start.advanced(by: .seconds(Self.interval))
                 // Keep a 1 s start-to-start cadence and skip ticks if OCR runs long.
                 due = nextTick > clock.now ? nextTick : clock.now.advanced(by: .milliseconds(50))
             } catch {
                 guard isCurrent(id) else { return }
+                guard canMonitor, change == captureChange else { continue }
                 failures += 1
                 isFrameCurrent = false
                 overlay.clearCanvas()
@@ -179,16 +181,21 @@ final class LiveTranslationController: ObservableObject {
         }
     }
 
-    private func readFrame(_ region: ScreenCapture.LiveRegion, session id: UUID) async throws {
-        let change = captureChange
+    private func canUseFrame(_ region: ScreenCapture.LiveRegion, session id: UUID, change: Int) -> Bool {
+        guard isCurrent(id), canMonitor, change == captureChange else { return false }
         guard region.sourceIsVisible else {
             isFrameCurrent = false
             overlay.clearCanvas()
             status = "返回所选窗口后继续"
-            return
+            return false
         }
+        return true
+    }
+
+    private func readFrame(_ region: ScreenCapture.LiveRegion, session id: UUID, change: Int) async throws {
+        guard canUseFrame(region, session: id, change: change) else { return }
         let image = try await region.capture()
-        guard isCurrent(id), canMonitor, change == captureChange, region.sourceIsVisible else { return }
+        guard canUseFrame(region, session: id, change: change) else { return }
         let digest = image.dataProvider?.data.map { SHA256.hash(data: $0 as Data) }
         if let digest, let latest, latest.digest == digest,
            image.width == latest.image.width, image.height == latest.image.height {
@@ -197,29 +204,29 @@ final class LiveTranslationController: ObservableObject {
             return
         }
         let result = try await OCRService.shared.recognize(image)
-        guard isCurrent(id), canMonitor, change == captureChange, region.sourceIsVisible else { return }
+        guard canUseFrame(region, session: id, change: change) else { return }
         let lines = assignStableIDs(to: result.lines)
         let previousLines = latest?.lines
         if let previousLines, previousLines.map(\.id) != lines.map(\.id), !lines.isEmpty {
             departedContext = boundaryContext(previous: previousLines, current: lines)
         }
-        if resolvedTarget == nil, !lines.isEmpty {
-            resolvedTarget = target ?? Language.defaultTarget(forSourceText: lines.map(\.text).joined(separator: " "))
-        }
-        let frame = Frame(image: image, digest: digest, lines: lines)
-        latest = frame
+        latest = Frame(image: image, digest: digest, lines: lines)
         isFrameCurrent = true
-        present(frame)
+        updatePresentation()
         if lines != previousLines {
             let cached = cachedTranslations(for: lines).count
             AppPaths.log("[实时 \(trace)] OCR lines=\(lines.count) cached=\(cached) pixels=\(image.width)x\(image.height) backend=\(result.backend)")
         }
-        scheduleInference()
     }
 
     private func scheduleInference() {
-        guard canMonitor, isFrameCurrent, let frame = latest, let language = resolvedTarget,
-              inferenceTask == nil, retryAfter.map({ $0 <= .now }) ?? true else { return }
+        guard canMonitor, isFrameCurrent, let frame = latest else { return }
+        guard !frame.lines.isEmpty else {
+            status = "等待区域出现文字"
+            return
+        }
+        guard let language = resolvedTarget, inferenceTask == nil,
+              retryAfter.map({ $0 <= .now }) ?? true else { return }
         let chosenModel = model
         let replyID = presentationID
         let id = sessionID
@@ -234,7 +241,7 @@ final class LiveTranslationController: ObservableObject {
             characters += line.text.count
         }
         guard !batch.isEmpty else {
-            status = frame.lines.isEmpty ? "等待区域出现文字" : "正在监测 · \(formatInterval) 秒"
+            status = "正在监测 · \(formatInterval) 秒"
             return
         }
         let nearby = referenceLines(for: batch, in: frame.lines, target: language, model: chosenModel)
@@ -243,7 +250,7 @@ final class LiveTranslationController: ObservableObject {
         inferenceTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                if self.sessionID == id {
+                if self.sessionID == id, self.presentationID == replyID {
                     self.inferenceTask = nil
                     self.scheduleInference()
                 }
@@ -260,9 +267,10 @@ final class LiveTranslationController: ObservableObject {
                 }
                 self.retryAfter = nil
                 AppPaths.log("[实时 \(self.trace)] 翻译返回 added=\(response.translations.count) cache=\(self.cache.count)")
-                if self.isFrameCurrent, let current = self.latest { self.present(current) }
+                if self.canMonitor, self.isFrameCurrent, let current = self.latest { self.present(current) }
             } catch {
-                guard self.isCurrent(id), self.presentationID == replyID else { return }
+                guard self.isCurrent(id), self.presentationID == replyID, self.canMonitor,
+                      self.isFrameCurrent, self.latest?.lines.isEmpty == false else { return }
                 self.retryAfter = .now.advanced(by: .seconds(5))
                 self.status = error.localizedDescription
                 AppPaths.log("[实时 \(self.trace)] 翻译失败 error=\(error)")
@@ -408,13 +416,18 @@ final class LiveTranslationController: ObservableObject {
     func resume() {
         guard isActive, isPaused else { return }
         overlay.dismissResults()
+        // 暂停期间源窗口可能收到新的内容，恢复前先等下一帧。
+        isFrameCurrent = false
+        overlay.clearCanvas()
         isPaused = false
         status = sourceIsFrontmost ? "正在采集…" : "返回原应用后继续"
         AppPaths.log("[实时 \(trace)] 继续")
     }
 
+    var canShowResults: Bool { isFrameCurrent && followUp?.translations.isEmpty == false }
+
     func showResults() {
-        guard let followUp else { return }
+        guard canShowResults, let followUp else { return }
         pause()
         overlay.showResults(followUp)
     }
@@ -422,21 +435,28 @@ final class LiveTranslationController: ObservableObject {
     func clearCache() {
         cache.removeAll(keepingCapacity: true)
         cacheOrder.removeAll(keepingCapacity: true)
-        resetPresentation()
+        updatePresentation(reset: true)
         AppPaths.log("[实时 \(trace)] 清空翻译缓存")
     }
 
-    private func resetPresentation() {
+    private func updatePresentation(reset: Bool = false) {
         guard isActive else { return }
-        presentationID = UUID()
-        resolvedTarget = target ?? latest.flatMap { frame in
-            frame.lines.isEmpty ? nil : Language.defaultTarget(forSourceText: frame.lines.map(\.text).joined(separator: " "))
+        let language = target ?? latest.flatMap { frame in
+            // 短暂无字时保留上一帧的语言，避免打断正在进行的翻译或追问。
+            frame.lines.isEmpty ? resolvedTarget : Language.defaultTarget(forSourceText: frame.lines.map(\.text).joined(separator: " "))
         }
-        retryAfter = nil
-        overlay.dismissResults()
-        followUp?.end()
-        followUp = nil
-        overlay.clearCanvas()
+        if reset || language != resolvedTarget {
+            presentationID = UUID()
+            inferenceTask?.cancel()
+            inferenceTask = nil
+            resolvedTarget = language
+            retryAfter = nil
+            departedContext = []
+            overlay.dismissResults()
+            followUp?.end()
+            followUp = nil
+            overlay.clearCanvas()
+        }
         if isFrameCurrent, let latest { present(latest) }
         scheduleInference()
     }
@@ -452,6 +472,7 @@ final class LiveTranslationController: ObservableObject {
     }
 
     func stop() {
+        guard isActive || isSelecting else { return }
         let hadSession = isActive
         let stoppedTrace = trace
         let cached = cache.count
@@ -475,6 +496,7 @@ final class LiveTranslationController: ObservableObject {
         ocrHold = nil
         llmHold = nil
         selection = nil
+        sourcePID = 0
         latest = nil
         recentScroll = nil
         departedContext = []

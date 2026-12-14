@@ -3,6 +3,8 @@ import SwiftUI
 /// API 设置
 struct APISettingsView: View {
     @ObservedObject private var store = APIConfigStore.shared
+    @ObservedObject private var toolbar = ToolbarPreferences.shared
+    @ObservedObject private var detector = AppContextDetector.shared
     @ObservedObject private var coordinator = TranslationCoordinator.shared
     @State private var editing: APIConfig?
     @State private var testingID: UUID?
@@ -13,10 +15,7 @@ struct APISettingsView: View {
     var body: some View {
         Form {
             Section("默认翻译引擎") {
-                Picker("引擎", selection: Binding(
-                    get: { ToolbarPreferences.shared.engine },
-                    set: { ToolbarPreferences.shared.engine = $0 }
-                )) {
+                Picker("引擎", selection: $toolbar.engine) {
                     ForEach(TranslationTask.EngineChoice.allCases, id: \.self) { e in
                         Text(e.displayName).tag(e)
                     }
@@ -40,9 +39,9 @@ struct APISettingsView: View {
                         } onEdit: {
                             editing = config
                         } onDelete: {
-                            store.delete(config)
+                            updateStore { try store.delete(config) }
                         } onSetDefault: {
-                            store.setDefault(config)
+                            updateStore { try store.setDefault(config) }
                         }
                     }
                 }
@@ -72,14 +71,11 @@ struct APISettingsView: View {
             }
 
             Section("上下文与隐私") {
-                Toggle("API 模式下发送应用上下文", isOn: Binding(
-                    get: { AppContextDetector.shared.sendContextToAPI },
-                    set: { AppContextDetector.shared.sendContextToAPI = $0 }
-                ))
-                Text("API 翻译只发送 OCR 识别出的文字和必要的翻译上下文（应用名称、专业领域、窗口标题、术语词典），不发送原始截图图片。")
+                Toggle("API 模式下发送应用上下文", isOn: $detector.sendContextToAPI)
+                Text("开启后可附带应用名称、专业领域、窗口标题、相关术语和附近文字。原始截图保留在本机。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                LabeledContent("最大发送字符数") {
+                LabeledContent("每次翻译原文字数上限") {
                     HStack {
                         Slider(value: Binding(
                             get: { Double(coordinator.maxContextChars) },
@@ -96,21 +92,27 @@ struct APISettingsView: View {
         .padding()
         .sheet(item: $editing) { cfg in
             APIConfigEditor(config: cfg, isNew: !store.configs.contains(where: { $0.id == cfg.id })) { updated, key in
-                if store.configs.contains(where: { $0.id == updated.id }) {
-                    store.update(updated, apiKey: key)
-                } else {
-                    store.add(updated, apiKey: key)
-                }
+                try store.store(updated, apiKey: key)
+                testResult[updated.id] = nil
                 editing = nil
             } onCancel: {
                 editing = nil
             }
-            .frame(minWidth: 600, idealWidth: 600, minHeight: 700, idealHeight: 700)
+            .frame(minWidth: 600, idealWidth: 600, minHeight: 440, idealHeight: 620)
         }
         .alert("操作失败", isPresented: $showError) {
             Button("好", role: .cancel) {}
         } message: {
             Text(errorMessage ?? "")
+        }
+    }
+
+    private func updateStore(_ operation: () throws -> Void) {
+        do {
+            try operation()
+        } catch {
+            errorMessage = error.localizedDescription
+            showError = true
         }
     }
 
@@ -202,13 +204,19 @@ struct APIConfigRow: View {
 struct APIConfigEditor: View {
     @State var config: APIConfig
     let isNew: Bool
-    let onSave: (APIConfig, String) -> Void
+    let onSave: (APIConfig, String) throws -> Void
     let onCancel: () -> Void
 
     @State private var apiKey: String = ""
     @State private var fetchingModels = false
     @State private var modelList: [String] = []
     @State private var errorText: String?
+
+    private var needsNewKey: Bool {
+        guard let saved = APIConfigStore.shared.config(id: config.id) else { return true }
+        return saved.endpoint?.host != config.endpoint?.host || saved.endpoint?.scheme != config.endpoint?.scheme
+            || saved.endpoint?.port != config.endpoint?.port || !saved.hasAPIKey
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -248,7 +256,7 @@ struct APIConfigEditor: View {
                                 Text("获取列表")
                             }
                         }
-                        .disabled(apiKey.isEmpty && !config.hasAPIKey)
+                        .disabled(fetchingModels || config.modelsEndpoint == nil || (apiKey.isEmpty && needsNewKey))
                     }
                     if !modelList.isEmpty {
                         Picker("选择模型", selection: $config.modelID) {
@@ -300,19 +308,35 @@ struct APIConfigEditor: View {
                     .keyboardShortcut(.cancelAction)
                 Button("保存") {
                     var c = config
-                    if c.name.trimmingCharacters(in: .whitespaces).isEmpty {
+                    c.name = c.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    c.modelID = c.modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+                    c.baseURL = c.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if c.name.isEmpty {
                         errorText = "请填写 API 名称"
                         return
                     }
-                    if c.baseURL.trimmingCharacters(in: .whitespaces).isEmpty {
-                        errorText = "请填写 Base URL"
+                    if c.endpoint == nil {
+                        errorText = "请输入包含 http 或 https 的有效 Base URL"
                         return
                     }
-                    if c.modelID.trimmingCharacters(in: .whitespaces).isEmpty {
+                    if c.modelID.isEmpty {
                         errorText = "请填写 Model ID"
                         return
                     }
-                    onSave(c, apiKey)
+                    guard c.maxTokens > 0 else {
+                        errorText = "最大 tokens 必须大于 0"
+                        return
+                    }
+                    guard !key.isEmpty || !needsNewKey else {
+                        errorText = "新增配置或更换服务地址后，请填写对应的 API Key。"
+                        return
+                    }
+                    do {
+                        try onSave(c, key)
+                    } catch {
+                        errorText = error.localizedDescription
+                    }
                 }
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)

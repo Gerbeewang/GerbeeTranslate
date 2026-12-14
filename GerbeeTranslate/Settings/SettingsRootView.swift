@@ -57,12 +57,19 @@ struct SettingsRootView: View {
 
 // MARK: - 通用设置
 
+extension Notification.Name {
+    static let iconSettingsChanged = Notification.Name("GerbeeTranslate.iconSettingsChanged")
+}
+
 struct GeneralSettingsView: View {
-    @AppStorage("general.launchAtLogin") private var launchAtLogin = false
+    @State private var loginStatus = SMAppService.mainApp.status
+    @State private var loginError: String?
+    @State private var screenAccess = ScreenCapture.hasPermission()
     @AppStorage("general.showMenuBarIcon") private var showMenuBarIcon = true
     @AppStorage("general.hideDockIcon") private var hideDockIcon = false
     @AppStorage("live.interval") private var liveInterval = 1.0
     @State private var shortcutConflict = false
+    @ObservedObject private var updates = UpdateChecker.shared
     @StateObject private var shortcuts = ShortcutManager.shared
     @ObservedObject private var textInput = TextSelectionInput.shared
     @ObservedObject private var ocr = OCRService.shared
@@ -70,15 +77,30 @@ struct GeneralSettingsView: View {
 
     var body: some View {
         Form {
+            Section("软件更新") {
+                LabeledContent("GerbeeTranslate " + updates.currentVersion) {
+                    Button(updates.isChecking ? "正在检查…" : "检查更新") { updates.check() }
+                        .disabled(updates.isChecking)
+                }
+            }
+
             Section("启动与显示") {
-                Toggle("开机自动启动", isOn: $launchAtLogin)
-                    .onChange(of: launchAtLogin) { _, newValue in
-                        LaunchAtLogin.set(enabled: newValue)
-                    }
+                Toggle("开机自动启动", isOn: Binding(
+                    get: { loginStatus == .enabled || loginStatus == .requiresApproval },
+                    set: setLoginItem
+                ))
+                if loginStatus == .requiresApproval {
+                    Button("在系统设置中允许登录项") { SMAppService.openSystemSettingsLoginItems() }
+                }
+                if let loginError { Text(loginError).font(.caption).foregroundStyle(.red) }
                 Toggle("显示菜单栏图标", isOn: $showMenuBarIcon)
+                    .disabled(hideDockIcon)
+                    .onChange(of: showMenuBarIcon) {
+                        NotificationCenter.default.post(name: .iconSettingsChanged, object: nil)
+                    }
                 Toggle("隐藏 Dock 图标（仅菜单栏）", isOn: $hideDockIcon)
-                    .onChange(of: hideDockIcon) { _, newValue in
-                        NSApp.setActivationPolicy(newValue ? .accessory : .regular)
+                    .onChange(of: hideDockIcon) {
+                        NotificationCenter.default.post(name: .iconSettingsChanged, object: nil)
                     }
             }
 
@@ -86,11 +108,11 @@ struct GeneralSettingsView: View {
                 ForEach(ShortcutManager.bindings, id: \.name) { binding in
                     shortcutRecorder(binding.title, binding.name)
                 }
-                Text("默认使用 Control + Shift + Command 加字母。可为每项单独设置快捷键。")
+                Text("默认使用 Control + Shift 加字母。可为每项单独设置快捷键。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if !shortcuts.unavailableDefaults.isEmpty {
-                    Text("默认快捷键已被占用：\(shortcuts.unavailableDefaults.joined(separator: "、"))。请在上方选用其他组合。")
+                    Text("检测到快捷键冲突：\(shortcuts.unavailableDefaults.joined(separator: "、"))。请在上方选用其他组合。")
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
@@ -119,7 +141,7 @@ struct GeneralSettingsView: View {
             Section("截图行为") {
                 LabeledContent("屏幕录制权限") {
                     HStack {
-                        if ScreenCapture.hasPermission() {
+                        if screenAccess {
                             Label("已授权", systemImage: "checkmark.circle.fill")
                                 .foregroundStyle(.green)
                         } else {
@@ -130,7 +152,7 @@ struct GeneralSettingsView: View {
                     }
                 }
                 Button("重新检查权限") {
-                    textInput.refreshPermission()
+                    refreshStatus()
                 }
             }
 
@@ -150,7 +172,7 @@ struct GeneralSettingsView: View {
                 Text("源语言默认自动识别。目标语言默认规则：原文为中文 → 英文；原文为非中文 → 简体中文。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Text("在截图工具栏中可以直接选择目标语言，选择会被记住。")
+                Text("截图工具栏和划词翻译浮窗会分别记住目标语言。选择「自动」即可恢复默认规则。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -182,6 +204,10 @@ struct GeneralSettingsView: View {
         }
         .formStyle(.grouped)
         .padding()
+        .onAppear(perform: refreshStatus)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshStatus()
+        }
         .alert("快捷键已被占用", isPresented: $shortcutConflict) {
             Button("好", role: .cancel) {}
         } message: {
@@ -195,24 +221,23 @@ struct GeneralSettingsView: View {
         }
         .id(shortcuts.recorderRevision)
     }
-}
+    private func refreshStatus() {
+        textInput.refreshPermission()
+        screenAccess = ScreenCapture.hasPermission()
+        loginStatus = SMAppService.mainApp.status
+    }
 
-/// 开机启动（macOS 13+ 使用 SMAppService）
-enum LaunchAtLogin {
-    static func set(enabled: Bool) {
+    private func setLoginItem(_ enabled: Bool) {
+        loginError = nil
         do {
             if enabled {
                 try SMAppService.mainApp.register()
             } else {
                 try SMAppService.mainApp.unregister()
             }
-            AppPaths.log("launch at login = \(enabled)")
         } catch {
-            AppPaths.log("launch at login failed: \(error.localizedDescription)")
+            loginError = error.localizedDescription
         }
-    }
-
-    static var isEnabled: Bool {
-        SMAppService.mainApp.status == .enabled
+        loginStatus = SMAppService.mainApp.status
     }
 }

@@ -8,7 +8,9 @@ A native macOS screenshot translator for Apple Silicon, with local OCR, local la
 
 ## 下载与安装
 
-下载最新版 `GerbeeTranslate-1.1.1-arm64.dmg` 后打开镜像，将 `GerbeeTranslate.app` 拖入「应用程序」，然后按下方的首次配置授权、导入模型或配置 API。安装包包含推理运行库，模型权重需单独获取。 [最新版](https://github.com/Gerbeewang/GerbeeTranslate/releases/latest) · [发布记录](https://github.com/Gerbeewang/GerbeeTranslate/releases)
+下载最新版 `GerbeeTranslate-1.1.2-arm64.dmg` 后打开镜像，将 `GerbeeTranslate.app` 拖入「应用程序」，然后按下方的首次配置授权、导入模型或配置 API。安装包包含推理运行库，模型权重需单独获取。 [最新版](https://github.com/Gerbeewang/GerbeeTranslate/releases/latest) · [发布记录](https://github.com/Gerbeewang/GerbeeTranslate/releases)
+
+安装后可在「设置 → 常规」或菜单栏选择「检查更新」，查看 GitHub 最新正式版本并前往发布页下载。
 
 公开安装包采用 Ad-hoc 签名，未经 Apple 公证。首次启动时 macOS 可能要求手动确认。请按 Release 附带的 `SHA256SUMS.txt` 核对下载文件，并查看 Apple 的打开说明。 [Apple 支持](https://support.apple.com/zh-cn/102445)
 
@@ -16,17 +18,19 @@ A native macOS screenshot translator for Apple Silicon, with local OCR, local la
 
 | 快捷键 | 功能 |
 | --- | --- |
-| ⌃⇧⌘A | 框选截图 → OCR → 翻译 → 原文位置覆盖 |
-| ⌃⇧⌘E | 翻译当前选中文字，不调用 OCR |
-| ⌃⇧⌘I | 打开文本翻译窗口，选择语言和模型后按回车翻译 |
-| ⌃⇧⌘L | 开始或停止实时滚动翻译，在当前窗口内框选监测区域 |
-| ⌃⇧⌘J | 打开独立 AI 对话，直接问问题并连续追问 |
+| ⌃⇧Q | 框选截图 → OCR → 翻译 → 原文位置覆盖 |
+| ⌃⇧W | 翻译当前选中文字，不调用 OCR |
+| ⌃⇧I | 打开文本翻译窗口，选择语言和模型后按回车翻译 |
+| ⌃⇧L | 开始或停止实时滚动翻译，在当前窗口内框选监测区域 |
+| ⌃⇧J | 打开独立 AI 对话，直接问问题并连续追问 |
 
-⌃⇧⌘ 表示 Control + Shift + Command。上表为当前源码的默认值，可在「设置 → 常规」修改。升级时会替换旧默认快捷键，自定义组合会保留。
+⌃⇧ 表示 Control + Shift。上表为当前源码的默认值，可在「设置 → 常规」修改。升级时会替换旧默认快捷键，自定义组合会保留。
 
 截图译文以无边框的局部覆盖显示，画布默认鼠标穿透，可继续操作下方软件。按住 **Option** 显示临时操作工具栏；也可从菜单选择“查看截图译文…”查看、复制完整译文。按 **Esc** 或选择“清除截图译文”关闭覆盖。
 
-单次截图翻译会在滚动、切换窗口或操作源界面时移除旧覆盖，以免错位。需要翻译新内容时，再按 ⌃⇧⌘A。
+单次截图翻译会在滚动、切换窗口或操作源界面时移除旧覆盖，以免错位。需要翻译新内容时，再按 ⌃⇧Q。
+
+划词翻译时，可在浮窗顶部切换目标语言，应用会用同一段原文重新翻译。划词和截图分别记住上次选择的语言，选择「自动」可恢复自动判断。
 
 在文本翻译窗口内，Shift + 回车插入换行。「最近记录」保留最近 30 条以内的结果，可从窗口清除。手动输入沿用现有语言和模型配置，并尝试在窗口打开前识别源应用和专业领域。
 
@@ -45,7 +49,7 @@ AI 对话可以随时打开。输入例如「目标在项目管理里是什么�
 ```bash
 bash Scripts/bootstrap_dependencies.sh
 SIGN_MODE=adhoc bash Scripts/build_all.sh
-open build/GerbeeTranslate-1.1.1.dmg
+open build/GerbeeTranslate-1.1.2.dmg
 ```
 
 在打开的 DMG 中，把 `GerbeeTranslate.app` 拖入“应用程序”，然后启动。**构建不会自动安装**；脚本生成 DMG 后会清理中间 `.app`，请通过 DMG 安装。
@@ -65,11 +69,11 @@ bootstrap 下载固定版本的构建工具和推理运行库到 `Vendor/`。依
 
 设置中的 OCR 页提供模型文件夹或 `.gtocr` 包导入，本地 LLM 页提供 GGUF 文件导入。请使用与运行库兼容的模型；列出或允许导入不代表所有模型都经过实测。OCR 模型需要匹配的检测模型、识别模型及字符字典，PP-OCRv6 字典的特殊要求见 [开发指南](Docs/DEVELOPMENT.md)。
 
-应用内也有模型下载入口，但当前仍存在重复任务、进度停留在 0、取消未有效停止任务、部分大小及哈希元数据不完整等问题，**下载流程尚未验收通过**。详细状态见 [验证记录](Docs/VALIDATION.md)。
+也可以在设置中下载模型。内置目录固定了下载版本，下载完成后会核对文件大小和 SHA-256。已在部分模型上实测下载、取消与重试，覆盖范围见 [验证记录](Docs/VALIDATION.md)。
 
 ## 本地数据与可选 API
 
-选择本地引擎时，OCR 和语言模型推理均在本机 Helper 进程中执行，翻译文字和截图不会通过这条推理路径发送给远端服务。首次依赖下载、模型下载会访问相应托管服务。
+选择本地引擎时，OCR 和语言模型推理均在本机 Helper 进程中执行，翻译文字和截图不会通过这条推理路径发送给远端服务。首次依赖下载、模型下载会访问相应托管服务。点击「检查更新」会请求 GitHub 的最新正式版信息，不会上传截图或译文。
 
 选择 API 引擎时，OCR 仍在本地执行，识别出的文字或选中文字、翻译提示词会发送到你配置的 API 端点。启用“发送上下文到 API”时，还会附带应用名称、Bundle ID、窗口标题及适用的领域说明、术语等上下文；**当前该开关默认开启**，可在上下文设置中关闭。当前 API 翻译请求不包含截图图片。API Key 存在 macOS Keychain，普通配置文件保存端点、模型名称等设置。
 

@@ -48,6 +48,12 @@ final class ChatWindowController: NSObject, NSWindowDelegate {
     private func registerEditor(_ editor: NSTextView) {
         self.editor = editor
         panel?.initialFirstResponder = editor
+        // SwiftUI can create the editor after the panel has already become key.
+        DispatchQueue.main.async { [weak self, weak editor] in
+            guard let panel = self?.panel, panel.isKeyWindow, let editor,
+                  editor.window === panel, self?.editor === editor else { return }
+            panel.makeFirstResponder(editor)
+        }
     }
 }
 

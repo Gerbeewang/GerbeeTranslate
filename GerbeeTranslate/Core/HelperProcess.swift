@@ -94,7 +94,7 @@ final class HelperProcess: @unchecked Sendable {
                                 if self.isRunning { self.terminateOnQueue() }
                                 self.setState(.launching)
                                 try self.launch()
-                                let loaded = try self.send(configuration)
+                                let loaded = try self.send(configuration, cancellation: cancellation)
                                 if let error = loaded.error { throw HelperError.loadFailed(error) }
                                 self.backend = loaded.backend ?? ""
                                 self.loadMilliseconds = loaded["load_ms"] as? Int ?? 0
@@ -102,7 +102,7 @@ final class HelperProcess: @unchecked Sendable {
                             }
                             try cancellation.check()
                             self.setState(.busy)
-                            let response = try self.send(requestData, timeout: timeout)
+                            let response = try self.send(requestData, cancellation: cancellation, timeout: timeout)
                             if let error = response.error { throw HelperError.remote(error) }
                             try cancellation.check()
                             self.setState(.ready)
@@ -142,7 +142,7 @@ final class HelperProcess: @unchecked Sendable {
         if let child, child.isRunning { child.terminate() }
     }
 
-    private func terminateOnQueue(ifIdle generation: UUID? = nil) {
+    private func terminateOnQueue(ifIdle generation: UUID? = nil, interrupt: Bool = false) {
         lock.lock()
         if let generation,
            idleGeneration != generation || activeRequests != 0 || !idleHolds.isEmpty {
@@ -163,10 +163,10 @@ final class HelperProcess: @unchecked Sendable {
         if generation != nil { AppPaths.log("\(kind.rawValue) idle → exiting to free memory") }
         if let p, p.isRunning {
             // 先礼貌退出，让 Helper 自行释放 llama/ORT 资源
-            if let input = p.standardInput as? Pipe {
+            if !interrupt, let input = p.standardInput as? Pipe {
                 try? input.fileHandleForWriting.write(contentsOf: Data("{\"cmd\":\"quit\"}\n".utf8))
             }
-            let deadline = Date().addingTimeInterval(1.5)
+            let deadline = Date().addingTimeInterval(interrupt ? 0 : 1.5)
             while p.isRunning && Date() < deadline {
                 Thread.sleep(forTimeInterval: 0.05)
             }
@@ -284,7 +284,7 @@ final class HelperProcess: @unchecked Sendable {
         AppPaths.log("\(kind.rawValue) launched pid=\(p.processIdentifier)")
     }
 
-    private func send(_ payload: Data, timeout: TimeInterval = 120) throws -> HelperResponse {
+    private func send(_ payload: Data, cancellation: RequestCancellation, timeout: TimeInterval = 120) throws -> HelperResponse {
         lock.lock()
         guard let inHandle = stdinPipe?.fileHandleForWriting,
               let outHandle = stdoutPipe?.fileHandleForReading else {
@@ -313,8 +313,16 @@ final class HelperProcess: @unchecked Sendable {
             let milliseconds = Int32(max(0, deadline.timeIntervalSinceNow * 1_000))
             guard milliseconds > 0 else { throw HelperError.timeout(Int(timeout)) }
             var descriptor = pollfd(fd: outHandle.fileDescriptor, events: Int16(POLLIN), revents: 0)
-            let available = poll(&descriptor, 1, milliseconds)
-            if available == 0 { throw HelperError.timeout(Int(timeout)) }
+            // Only interrupt the request currently owning the pipe. A queued cancellation
+            // must never kill a different caller's model or consume its response.
+            do {
+                try cancellation.check()
+            } catch {
+                terminateOnQueue(interrupt: true)
+                throw error
+            }
+            let available = poll(&descriptor, 1, min(milliseconds, 100))
+            if available == 0 { continue }
             if available < 0 {
                 if errno == EINTR { continue }
                 throw HelperError.crashed(kind.rawValue)

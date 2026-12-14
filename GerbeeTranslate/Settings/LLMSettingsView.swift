@@ -8,6 +8,7 @@ struct LLMSettingsView: View {
     @State private var showImporter = false
     @State private var errorMessage: String?
     @State private var showError = false
+    @State private var pendingDeletion: InstalledLLMModel?
 
     var body: some View {
         Form {
@@ -79,7 +80,6 @@ struct LLMSettingsView: View {
                             if model.id != registry.selectedModelID {
                                 Button("使用") {
                                     registry.selectedModelID = model.id
-                                    service.restart()
                                 }
                                 .controlSize(.small)
                             } else {
@@ -91,7 +91,7 @@ struct LLMSettingsView: View {
                                     .cornerRadius(4)
                             }
                             Button(role: .destructive) {
-                                delete(model)
+                                pendingDeletion = model
                             } label: {
                                 Image(systemName: "trash")
                             }
@@ -126,7 +126,7 @@ struct LLMSettingsView: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        if registry.models.contains(where: { $0.name == model.name }) {
+                        if registry.isInstalled(model) {
                             Label("已安装", systemImage: "checkmark.circle.fill")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.green)
@@ -257,6 +257,15 @@ struct LLMSettingsView: View {
         }
         .formStyle(.grouped)
         .padding()
+        .confirmationDialog("删除模型文件？", isPresented: Binding(
+            get: { pendingDeletion != nil },
+            set: { if !$0 { pendingDeletion = nil } }
+        ), presenting: pendingDeletion) { model in
+            Button("删除模型文件", role: .destructive) { delete(model) }
+            Button("取消", role: .cancel) {}
+        } message: { model in
+            Text("将从磁盘删除 \(URL(fileURLWithPath: model.path).lastPathComponent)，无法恢复。")
+        }
         .fileImporter(isPresented: $showImporter,
                       allowedContentTypes: [.data],
                       allowsMultipleSelection: false) { result in
@@ -286,13 +295,15 @@ struct LLMSettingsView: View {
     private func download(_ model: CatalogModel) {
         guard !downloads.isDownloading(modelID: model.id) else { return }
         Task {
-            let dir = AppPaths.llmModels.appendingPathComponent(
-                model.name.components(separatedBy: " ").first ?? "Custom", isDirectory: true)
-            let ok = await downloads.downloadLLM(model: model, to: dir)
-            if ok {
-                registry.scanDisk()
-                AppPaths.log("LLM model installed: \(model.name)")
+            let dir = AppPaths.llmModels.appendingPathComponent(model.directoryName, isDirectory: true)
+            guard await downloads.download(model: model, to: dir) else { return }
+            registry.scanDisk()
+            if !registry.isInstalled(model) {
+                errorMessage = "无法读取下载的 GGUF 模型信息。"
+                showError = true
+                return
             }
+            AppPaths.log("LLM model installed: \(model.name)")
         }
     }
 

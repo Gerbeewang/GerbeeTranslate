@@ -172,39 +172,73 @@ final class TranslationCoordinator: ObservableObject {
         let system = PromptBuilder.buildSystemPrompt(base: systemPromptBase, target: target,
                                                      promptContext: promptContext,
                                                      includeContext: includeContext)
-        func infer(_ batch: [OCRLine]) async throws -> String {
-            try Task.checkCancellation()
-            let user = PromptBuilder.buildUserMessage(lines: batch, target: target,
-                promptContext: promptContext, includeContext: includeContext,
-                maxContextChars: max(maxContextChars, batch.reduce(0) { $0 + $1.text.count }),
-                referenceLines: includeContext ? referenceLines : [])
-            return try await inferText(system: system, user: user, selection: selection, useTranslationPrompt: true)
+        let budget = max(1, maxContextChars)
+        if engine == .api && lines.contains(where: { $0.text.count > budget }) {
+            throw NSError(domain: "Translation", code: 3, userInfo: [
+                NSLocalizedDescriptionKey: "单段原文超过 API 每次发送的上限（\(budget) 字）。请分段翻译，或在「设置 → API」调整上限。"
+            ])
         }
-        let raw = try await infer(lines)
 
-        let parsed = TranslationParser.parse(raw, expectedIDs: lines.map(\.id))
-        var warnings = parsed.warnings
-        var translations = parsed.translations
-        // 缺失 ID 往往意味着模型合并了行，已有 ID 也可能对应错误的原文。
-        // 此时整批逐行重新推理，保持一条输入、一条输出，不使用原文占位。
-        if !parsed.missingIDs.isEmpty { translations.removeAll() }
-        for line in lines where translations[line.id] == nil {
-            AppPaths.log("translation retry individual id=\(line.id)")
-            let retryRaw = try await infer([line])
-            let retry = TranslationParser.parse(retryRaw, expectedIDs: [line.id])
-            guard let translated = retry.translations[line.id] else {
-                throw NSError(domain: "Translation", code: 2, userInfo: [
-                    NSLocalizedDescriptionKey: "模型未返回第 \(line.id) 段译文，单独重试后仍失败。请重试。"
-                ])
-            }
-            translations[line.id] = translated
+        // Live frames use sparse, long-lived IDs. Give the model a contiguous set for
+        // each request and map it back only after validating the entire response.
+        var rawResponses: [String] = []
+        func infer(_ batch: [OCRLine]) async throws -> TranslationParser.ParseResult {
+            try Task.checkCancellation()
+            var numbered = batch
+            for index in numbered.indices { numbered[index].id = index + 1 }
+            let user = PromptBuilder.buildUserMessage(lines: numbered, target: target,
+                promptContext: promptContext, includeContext: includeContext,
+                referenceLines: includeContext ? referenceLines : [])
+            let raw = try await inferText(system: system, user: user, selection: selection, useTranslationPrompt: true)
+            rawResponses.append(raw)
+            let original = Dictionary(uniqueKeysWithValues: numbered.map { ($0.id, $0.text) })
+            return TranslationParser.parse(raw, expectedIDs: numbered.map(\.id), sourceTexts: original)
         }
-        if !parsed.missingIDs.isEmpty {
-            warnings.removeAll { $0.hasPrefix("缺少 ") }
-            AppPaths.log("translation recovered ids=\(parsed.missingIDs)")
+
+        var warnings: [String] = []
+        var translations: [Int: String] = [:]
+        for batch in Self.batches(lines, characterLimit: budget) {
+            let parsed = try await infer(batch)
+            if parsed.missingIDs.isEmpty {
+                for (index, line) in batch.enumerated() {
+                    translations[line.id] = parsed.translations[index + 1]
+                }
+                warnings += parsed.warnings
+                continue
+            }
+
+            // A merged line can shift even the IDs present in a partial answer.
+            for line in batch {
+                AppPaths.log("translation retry individual id=\(line.id)")
+                let retry = try await infer([line])
+                guard let translated = retry.translations[1] else {
+                    throw NSError(domain: "Translation", code: 2, userInfo: [
+                        NSLocalizedDescriptionKey: "模型未返回第 \(line.id) 段译文，单独重试后仍失败。请重试。"
+                    ])
+                }
+                translations[line.id] = translated
+            }
         }
         return Output(translations: translations, warnings: warnings,
-                      rawModelOutput: raw, usedEngine: engine)
+                      rawModelOutput: rawResponses.joined(separator: "\n"), usedEngine: engine)
+    }
+
+    static func batches(_ lines: [OCRLine], characterLimit: Int) -> [[OCRLine]] {
+        var batches: [[OCRLine]] = []
+        var batch: [OCRLine] = []
+        var used = 0
+        for line in lines {
+            let length = line.text.count
+            if !batch.isEmpty && (used + length > characterLimit || batch.count >= 24) {
+                batches.append(batch)
+                batch = []
+                used = 0
+            }
+            batch.append(line)
+            used += length
+        }
+        if !batch.isEmpty { batches.append(batch) }
+        return batches
     }
 
     func shouldIncludeContext(for selection: ModelSelection) -> Bool {

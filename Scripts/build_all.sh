@@ -70,6 +70,7 @@ mkdir -p "$FRAMEWORKS" "$HELPERS"
 
 cp -f "$BUILD_DIR/helpers/OCRHelper" "$HELPERS/OCRHelper"
 cp -f "$BUILD_DIR/helpers/LLMHelper" "$HELPERS/LLMHelper"
+cp -f "$BUILD_DIR/helpers/UpdateHelper" "$HELPERS/UpdateHelper"
 chmod +x "$HELPERS"/*
 
 # ONNX Runtime
@@ -199,6 +200,7 @@ GerbeeTranslate 安装说明
 • 运行环境为 Apple Silicon，应用部署目标为 macOS 15.0。
 • 本地 OCR 和语言模型在本机推理。切换到 API 模式会向所选服务发送待处理文字。
 • 安装包不附模型权重。请在设置中导入模型或配置支持的 API。
+• 设置 → 检查更新 → 一键更新，可自动安装新版并重启。
 • 模型文件保存在 ~/Library/Application Support/GerbeeTranslate/，删除应用不会删除模型。
 TXT
 

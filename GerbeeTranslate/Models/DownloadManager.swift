@@ -1,51 +1,6 @@
 import Foundation
 import CryptoKit
 
-/// 同一 URLSessionDownloadTask 负责进度、取消和最终文件。委托队列串行交付回调。
-private final class FileTransfer: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-    let partialURL: URL
-    let progress: @Sendable (Int64) -> Void
-    let completion: CheckedContinuation<Void, Error>
-    // 只在 URLSession 的串行委托队列读写。统一在 didCompleteWithError 恢复 continuation，
-    // 包括文件已到达但用户同时取消的情况。
-    private var result: Result<Void, Error> = .failure(URLError(.cannotCreateFile))
-
-    init(partialURL: URL, progress: @escaping @Sendable (Int64) -> Void,
-         completion: CheckedContinuation<Void, Error>) {
-        self.partialURL = partialURL
-        self.progress = progress
-        self.completion = completion
-    }
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
-                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
-                    totalBytesExpectedToWrite: Int64) {
-        progress(totalBytesWritten)
-    }
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
-                    didFinishDownloadingTo location: URL) {
-        // URLSession 会在回调返回时移除临时文件。
-        result = Result {
-            guard let response = downloadTask.response as? HTTPURLResponse else {
-                throw URLError(.badServerResponse)
-            }
-            guard (200...299).contains(response.statusCode) else {
-                throw DownloadError.http(response.statusCode)
-            }
-            try FileManager.default.moveItem(at: location, to: partialURL)
-        }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if let error {
-            completion.resume(throwing: error)
-        } else {
-            completion.resume(with: result)
-        }
-    }
-}
-
 private enum DownloadError: LocalizedError {
     case http(Int)
     case invalidFile
@@ -124,7 +79,11 @@ final class DownloadTask: ObservableObject, Identifiable {
         defer { request = nil }
         do {
             try await withCheckedThrowingContinuation { continuation in
-                let delegate = FileTransfer(partialURL: partialURL, progress: { [weak self] bytes in
+                let delegate = FileTransfer(partialURL: partialURL, validate: { response in
+                    guard (200...299).contains(response.statusCode) else {
+                        throw DownloadError.http(response.statusCode)
+                    }
+                }, progress: { [weak self] bytes in
                     Task { @MainActor in self?.updateProgress(bytes) }
                 }, completion: continuation)
                 let config = URLSessionConfiguration.default
@@ -208,6 +167,8 @@ final class DownloadManager: ObservableObject {
     @Published private var activeModelIDs: Set<String> = []
 
     private init() {}
+
+    var hasActiveDownloads: Bool { !activeModelIDs.isEmpty }
 
     func clearFinished() {
         tasks.removeAll { !$0.isActive }

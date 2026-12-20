@@ -41,8 +41,8 @@ targets:
         CFBundleName: GerbeeTranslate
         CFBundleDisplayName: GerbeeTranslate
         CFBundleIdentifier: com.gerbee.GerbeeTranslate
-        CFBundleShortVersionString: "1.1.3"
-        CFBundleVersion: "5"
+        CFBundleShortVersionString: "1.1.4"
+        CFBundleVersion: "6"
         CFBundlePackageType: APPL
         CFBundleExecutable: GerbeeTranslate
         CFBundleIconFile: AppIcon
@@ -82,7 +82,7 @@ targets:
           APP="$TARGET_BUILD_DIR/$FULL_PRODUCT_NAME"
           [ -d "$APP" ] || { echo "error: app not built"; exit 1; }
           mkdir -p "$APP/Contents/Helpers" "$APP/Contents/Frameworks"
-          for h in OCRHelper LLMHelper; do
+          for h in OCRHelper LLMHelper UpdateHelper; do
             src="$SRCROOT/build/helpers/$h"
             if [ ! -f "$src" ]; then
               echo "error: $src missing — run Scripts/build_helpers.sh first"; exit 1
@@ -104,8 +104,8 @@ targets:
       properties:
         CFBundleIdentifier: com.gerbee.GerbeeTranslate.OCRHelper
         CFBundleName: OCRHelper
-        CFBundleShortVersionString: "1.1.3"
-        CFBundleVersion: "5"
+        CFBundleShortVersionString: "1.1.4"
+        CFBundleVersion: "6"
         LSMinimumSystemVersion: "15.0"
         LSUIElement: true
     settings:
@@ -137,8 +137,8 @@ targets:
       properties:
         CFBundleIdentifier: com.gerbee.GerbeeTranslate.LLMHelper
         CFBundleName: LLMHelper
-        CFBundleShortVersionString: "1.1.3"
-        CFBundleVersion: "5"
+        CFBundleShortVersionString: "1.1.4"
+        CFBundleVersion: "6"
         LSMinimumSystemVersion: "15.0"
         LSUIElement: true
     settings:

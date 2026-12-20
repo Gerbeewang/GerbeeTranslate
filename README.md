@@ -8,9 +8,11 @@ A native macOS screenshot translator for Apple Silicon, with local OCR, local la
 
 ## 下载与安装
 
-下载最新版 `GerbeeTranslate-1.1.3-arm64.dmg` 后打开镜像，将 `GerbeeTranslate.app` 拖入「应用程序」，然后按下方的首次配置授权、导入模型或配置 API。安装包包含推理运行库，模型权重需单独获取。 [最新版](https://github.com/Gerbeewang/GerbeeTranslate/releases/latest) · [发布记录](https://github.com/Gerbeewang/GerbeeTranslate/releases)
+下载最新版 `GerbeeTranslate-1.1.4-arm64.dmg` 后打开镜像，将 `GerbeeTranslate.app` 拖入「应用程序」，然后按下方的首次配置授权、导入模型或配置 API。安装包包含推理运行库，模型权重需单独获取。 [最新版](https://github.com/Gerbeewang/GerbeeTranslate/releases/latest) · [发布记录](https://github.com/Gerbeewang/GerbeeTranslate/releases)
 
-在设置窗口左下角点击「检查更新」，可查看 GitHub 最新正式版并前往发布页下载。常规页和菜单栏也保留了这个入口。
+从 **v1.1.4** 起，点击设置窗口左下角、常规页或菜单栏中的「检查更新」。有新版时，点「一键更新」即可下载、校验、安装并自动重启。下载期间可取消。更新只替换应用包，保留已安装的模型、API 配置、翻译历史和快捷键。
+
+v1.1.3 及更早的版本需要先手动安装一次新版。请从有写入权限的文件夹运行应用，不能直接在 DMG 内更新。公开包使用 Ad-hoc 签名，macOS 可能要求重新授权辅助功能或屏幕录制。
 
 公开安装包采用 Ad-hoc 签名，未经 Apple 公证。首次启动时 macOS 可能要求手动确认。请按 Release 附带的 `SHA256SUMS.txt` 核对下载文件，并查看 Apple 的打开说明。 [Apple 支持](https://support.apple.com/zh-cn/102445)
 
@@ -47,19 +49,25 @@ AI 对话可以随时打开。输入例如「目标在项目管理里是什么�
 
 ## 从源码构建
 
-需要 Apple Silicon Mac、支持 Swift 6 的完整 Xcode，以及首次下载依赖时的网络连接。当前构建已使用 **Xcode 27.2** 验证；应用和两个 Helper 的部署目标均为 **macOS 15.0 / arm64**，尚未在 macOS 15 实机上做运行验证。仅安装 Command Line Tools 不足以完成整个 App 构建。
+需要 Apple Silicon Mac、支持 Swift 6 的完整 Xcode，以及首次下载依赖时的网络连接。当前构建已使用 **Xcode 27.2** 验证；应用和三个 Helper 的部署目标均为 **macOS 15.0 / arm64**，尚未在 macOS 15 实机上做运行验证。仅安装 Command Line Tools 不足以完成整个 App 构建。
 
 克隆仓库并进入项目目录后运行：
 
 ```bash
 bash Scripts/bootstrap_dependencies.sh
 SIGN_MODE=adhoc bash Scripts/build_all.sh
-open build/GerbeeTranslate-1.1.3.dmg
+open build/GerbeeTranslate-1.1.4.dmg
 ```
 
 在打开的 DMG 中，把 `GerbeeTranslate.app` 拖入“应用程序”，然后启动。**构建不会自动安装**；脚本生成 DMG 后会清理中间 `.app`，请通过 DMG 安装。
 
 bootstrap 下载固定版本的构建工具和推理运行库到 `Vendor/`。依赖来源、版本和校验信息见 [依赖说明](Docs/DEPENDENCIES.md)。Xcode 工程由 `project.yml` 生成；完整构建脚本还负责嵌入 Helper、动态库、许可证及签名。
+
+### 发布支持一键更新的版本
+
+维护者在发布机器上构建公开 DMG 后，运行 `bash Scripts/package_update.sh`。将输出目录中的 `GerbeeTranslate-<版本号>-arm64.dmg`、同名的 `.dmg.sig` 和 `SHA256SUMS.txt` 一起上传到 GitHub Releases，以 `v主版本.次版本.修订号` 标记为最新正式版。客户端核对下载大小、GitHub 返回的 SHA-256、独立的 Ed25519 签名及应用标识和版本。缺少签名的版本不能在应用内安装。
+
+签名私钥保存在发布机器的 `~/.gerbee-signing/GerbeeTranslate-updates.ed25519`，应单独安全备份，切勿上传或随包分发。独立分支若要自建更新源，可在自己的发布机器上用 `swift Scripts/sign_update.swift --generate-key` 生成专属密钥，并在首次发布前替换内置公钥及 GitHub 仓库地址。日常构建不需要私钥。
 
 `SIGN_MODE=adhoc` 不需要 Apple Developer Program。若本机已有脚本识别的本地签名身份，会优先使用该身份，否则使用 Ad-hoc 签名；此方式不提供 Apple Developer ID 公证。首次启动的系统安全提示与权限授权需在本机完成。重新构建或更换签名身份后，可能需要重新授权。
 
@@ -78,7 +86,7 @@ bootstrap 下载固定版本的构建工具和推理运行库到 `Vendor/`。依
 
 ## 本地数据与可选 API
 
-选择本地引擎时，OCR 和语言模型推理均在本机 Helper 进程中执行，翻译文字和截图不会通过这条推理路径发送给远端服务。首次依赖下载、模型下载会访问相应托管服务。点击「检查更新」会请求 GitHub 的最新正式版信息，不会上传截图或译文。
+选择本地引擎时，OCR 和语言模型推理均在本机 Helper 进程中执行，翻译文字和截图不会通过这条推理路径发送给远端服务。首次依赖下载、模型下载会访问相应托管服务。点击「检查更新」会请求 GitHub 的最新正式版信息，选择「一键更新」后才下载签名和安装包。更新过程不会上传截图或译文。
 
 选择 API 引擎时，OCR 仍在本地执行，识别出的文字或选中文字、翻译提示词会发送到你配置的 API 端点。启用“发送上下文到 API”时，还会附带应用名称、Bundle ID、窗口标题及适用的领域说明、术语等上下文；**当前该开关默认开启**，可在上下文设置中关闭。当前 API 翻译请求不包含截图图片。API Key 存在 macOS Keychain，普通配置文件保存端点、模型名称等设置。
 

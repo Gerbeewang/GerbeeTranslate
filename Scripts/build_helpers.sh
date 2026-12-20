@@ -1,5 +1,5 @@
 #!/bin/bash
-# 构建两个 Helper 可执行文件（OCRHelper / LLMHelper）。
+# 构建推理与更新 Helper。
 # 先运行 bootstrap_dependencies.sh 将官方 arm64 预编译依赖下载到 Vendor/。
 # 需要 Xcode C++ 工具链；无需单独编译 Metal 着色器。
 set -euo pipefail
@@ -24,8 +24,12 @@ clang++ -arch arm64 -mmacosx-version-min=15.0 -std=c++17 -O2 -o "$OUT/LLMHelper"
   -L"$LLAMA/lib" -lllama -lggml -lggml-base -lggml-cpu -lggml-blas -lggml-metal -lggml-rpc -lllama-common \
   -Wl,-rpath,@loader_path/../Frameworks
 
+echo "==> 构建 UpdateHelper"
+swiftc -O -swift-version 6 -target arm64-apple-macosx15.0 \
+  "$ROOT/Helpers/UpdateHelper/main.swift" -o "$OUT/UpdateHelper"
+
 # 校验产物
-for h in OCRHelper LLMHelper; do
+for h in OCRHelper LLMHelper UpdateHelper; do
   if [ ! -x "$OUT/$h" ]; then
     echo "error: $OUT/$h 未生成" >&2
     exit 1

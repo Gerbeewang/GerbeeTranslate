@@ -66,7 +66,7 @@ private struct SidebarUpdateButton: View {
             HStack(spacing: 6) {
                 Image(systemName: "arrow.triangle.2.circlepath")
                     .foregroundStyle(.tint)
-                Text(updates.isChecking ? "正在检查…" : "检查更新")
+                Text(updates.phase.title)
                 Spacer(minLength: 0)
                 Text("v" + updates.currentVersion)
                     .font(.caption.monospacedDigit())
@@ -77,7 +77,7 @@ private struct SidebarUpdateButton: View {
         }
         .buttonStyle(.bordered)
         .disabled(updates.isChecking)
-        .help("查看 GitHub 上的最新正式版")
+        .help("检查 GitHub 正式版，发现新版可一键更新")
         .padding(12)
     }
 }
@@ -106,7 +106,7 @@ struct GeneralSettingsView: View {
         Form {
             Section("软件更新") {
                 LabeledContent("GerbeeTranslate " + updates.currentVersion) {
-                    Button(updates.isChecking ? "正在检查…" : "检查更新") { updates.check() }
+                    Button(updates.phase.title) { updates.check() }
                         .disabled(updates.isChecking)
                 }
             }

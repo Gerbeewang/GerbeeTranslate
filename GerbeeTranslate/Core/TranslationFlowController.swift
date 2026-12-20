@@ -197,7 +197,10 @@ final class TranslationFlowController: ObservableObject {
         do {
             let r = try await OCRService.shared.recognize(image)
             guard !Task.isCancelled else { return }
-            lines = r.lines
+            let limit = ToolbarPreferences.shared.engine == .api
+                ? min(900, TranslationCoordinator.shared.maxContextChars) : 900
+            lines = OCRLineGrouper.paragraphs(r.lines, characterLimit: limit)
+            logStage("OCR 排版 rows=\(r.lines.count) blocks=\(lines.count)")
             stage = "OCR 完成"
             logStage("OCR 完成：\(lines.count) lines, backend=\(r.backend), det=\(r.detMs)ms rec=\(r.recMs)ms")
         } catch {
@@ -327,12 +330,12 @@ final class TranslationFlowController: ObservableObject {
             guard let session = followUpSession,
                   let revised = OverlayRenderer.composite(base: base, lines: lines,
                                                         translations: session.translations, style: style) else { return }
-            OverlayWindowController.shared.replaceImage(revised.image, scale: scale)
+            OverlayWindowController.shared.replaceImage(revised, scale: scale)
         }
         OverlayWindowController.shared.show(
-            image: comp.image, lines: lines, translations: translations,
-            hitRegions: comp.hitRegions, screenRect: screenRect, scale: scale,
-            style: style, statusText: nil, warnings: warnings, ownerPID: ownerPID,
+            composite: comp, lines: lines, translations: translations,
+            screenRect: screenRect, scale: scale,
+            style: style, warnings: warnings, ownerPID: ownerPID,
             followUpSession: followUpSession
         )
         AppPaths.log("[截图 \(trace)] 渲染完成 windowRect=\(screenRect) elapsed=\(renderStarted.duration(to: .now))")

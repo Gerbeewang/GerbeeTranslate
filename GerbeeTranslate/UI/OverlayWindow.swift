@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// 默认只显示原位文字补丁；画布始终鼠标穿透，操作放在独立的临时面板。
+/// 译文可直接选择。保留透明区域和按 Option 显示的临时操作面板。
 @MainActor
 final class OverlayWindowController: NSObject {
     static let shared = OverlayWindowController()
@@ -25,9 +25,9 @@ final class OverlayWindowController: NSObject {
     private var anchor = CGRect.zero
     private var followUpSession: TranslationFollowUpSession?
 
-    func show(image: CGImage, lines: [OCRLine], translations: [Int: String],
-              hitRegions: [Int: CGRect], screenRect: CGRect, scale: CGFloat,
-              style: OverlayStyle, statusText: String?, warnings: [String], ownerPID: pid_t,
+    func show(composite: OverlayRenderer.Composite, lines: [OCRLine], translations: [Int: String],
+              screenRect: CGRect, scale: CGFloat,
+              style: OverlayStyle, warnings: [String], ownerPID: pid_t,
               followUpSession: TranslationFollowUpSession? = nil) {
         onDismissLoading = nil
         close(reason: "replace-with-result")
@@ -50,26 +50,21 @@ final class OverlayWindowController: NSObject {
             onInteraction?()
         }
         sourcePID = ownerPID
-        let size = CGSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)
-        // 全局截图坐标的原点是主显示器左上角，不能使用所有屏幕的最高 maxY。
         let primaryTop = NSScreen.screens.first?.frame.maxY ?? 0
-        anchor = CGRect(x: screenRect.minX, y: primaryTop - screenRect.minY - size.height,
-                        width: size.width, height: size.height)
-        let p = makePanel(frame: anchor, acceptsInput: false)
-        p.contentView = OverlayHostingView(rootView:
-            Image(decorative: image, scale: scale)
-                .frame(width: size.width, height: size.height)
-                .allowsHitTesting(false))
-        p.setFrame(anchor, display: false)
-        p.orderFrontRegardless()
+        anchor = CGRect(x: screenRect.minX, y: primaryTop - screenRect.maxY,
+                        width: screenRect.width, height: screenRect.height)
+        let p = makePanel(frame: anchor, acceptsInput: true)
+        p.allowsKey = true
         panel = p
+        replaceImage(composite, scale: scale)
+        p.orderFrontRegardless()
         installMonitors()
-        AppPaths.log("overlay shown immersive=true mousePassThrough=\(p.ignoresMouseEvents) frame=\(p.frame) key=\(p.isKeyWindow) regions=\(hitRegions.count) isOnActiveSpace=\(p.isOnActiveSpace) window=\(p.windowNumber) generation=\(generation)")
+        AppPaths.log("overlay shown immersive=true selectable=true frame=\(p.frame) regions=\(composite.blocks.count) isOnActiveSpace=\(p.isOnActiveSpace) generation=\(generation)")
         if style.autoCloseSeconds > 0 {
             let currentGeneration = generation
             autoCloseTimer = Timer.scheduledTimer(withTimeInterval: style.autoCloseSeconds, repeats: false) { [weak self] _ in
                 Task { @MainActor in
-                    guard self?.generation == currentGeneration else { return }
+                    guard self?.generation == currentGeneration, self?.autoCloseTimer != nil else { return }
                     self?.close()
                 }
             }
@@ -77,12 +72,32 @@ final class OverlayWindowController: NSObject {
     }
 
     /// Recompose from the task's original capture without ending its follow-up conversation.
-    func replaceImage(_ image: CGImage, scale: CGFloat) {
+    func replaceImage(_ composite: OverlayRenderer.Composite, scale: CGFloat) {
         guard let panel else { return }
-        let size = CGSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)
-        panel.contentView = OverlayHostingView(rootView:
-            Image(decorative: image, scale: scale)
-                .frame(width: size.width, height: size.height).allowsHitTesting(false))
+        let canvas = OverlayTextCanvas(composite: composite, scale: scale,
+            onInteraction: { [weak self] in self?.followUpSession?.onInteraction?() },
+            copyAll: { [weak self] in self?.copyAll() },
+            showDetails: { [weak self] in self?.showDetails() },
+            dismiss: { [weak self] in self?.close() })
+        let screen = NSScreen.screens.max {
+            $0.frame.intersection(anchor).area < $1.frame.intersection(anchor).area
+        }
+        let height = min(canvas.frame.height, max(anchor.height, anchor.maxY - (screen?.frame.minY ?? anchor.minY)))
+        let frame = CGRect(x: anchor.minX, y: anchor.maxY - height, width: canvas.frame.width, height: height)
+        let offset = (panel.contentView as? NSScrollView)?.contentView.bounds.minY ?? 0
+        panel.setFrame(frame, display: false)
+        if canvas.frame.height > height {
+            // A long minimum-size translation at the bottom edge remains fully accessible.
+            let scroll = NSScrollView(frame: CGRect(origin: .zero, size: frame.size))
+            scroll.drawsBackground = false
+            scroll.scrollerStyle = .overlay
+            scroll.hasVerticalScroller = true
+            scroll.documentView = canvas
+            panel.contentView = scroll
+            canvas.scroll(CGPoint(x: 0, y: min(max(0, offset), canvas.frame.height - height)))
+        } else {
+            panel.contentView = canvas
+        }
     }
 
     /// 加载时只显示短暂状态，不用截图冻结原软件的整个选区。
@@ -251,6 +266,17 @@ final class OverlayWindowController: NSObject {
             AppPaths.log("overlay dismissed reason=escape generation=\(generation)")
             close()
             return
+        }
+        if local && event.window === panel && !translations.isEmpty {
+            if panel?.contentView is NSScrollView && event.type != .keyDown {
+                // This includes drags on the scroller itself and in the text view.
+                followUpSession?.onInteraction?()
+                return
+            }
+            if event.type == .keyDown, panel?.firstResponder is NSTextView { return }
+            if event.type == .leftMouseDragged { return }
+            if event.type == .leftMouseDown || event.type == .rightMouseDown,
+               let root = panel?.contentView, root.hitTest(event.locationInWindow) is NSTextView { return }
         }
         // 菜单鼠标入口需要保留结果；不能因鼠标停在顶部而忽略键盘/滚轮事件。
         let point = NSEvent.mouseLocation

@@ -9,6 +9,7 @@
 #include <cstring>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -298,9 +299,9 @@ struct TextLine {
 class Engine {
 public:
     bool load(const ModelConfig& cfg, std::string& err) {
+        loaded_ = false;
         cfg_ = cfg;
-        // det：CoreML 有实测收益；rec 输入过小（48×320），CPU 已足够快且 CoreML 加载慢 26 倍，
-        // 因此 rec 优先 CPU，除非用户显式要求全部 CoreML。
+        // det 使用 Core ML；rec 以 48×320 为常用尺寸，沿用启动更快的 CPU 推理。
         std::string e1, e2;
         det_ = create_session(cfg.det_path, cfg.use_coreml, cfg.cache_dir, e1);
         if (!det_) {
@@ -315,6 +316,26 @@ public:
         }
         rec_ = create_session(cfg.rec_path, false, "", e2);
         if (!rec_) { err = "rec 模型加载失败: " + e2; return false; }
+
+        try {
+            const auto shape = rec_->sess->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
+            if (shape.size() != 4 || (shape[1] > 0 && shape[1] != 3) ||
+                shape[0] > 32 || shape[2] > 256 || shape[3] > max_rec_width) {
+                err = "不支持的识别模型输入尺寸";
+                return false;
+            }
+            fixed_batch_ = shape[0] > 0 ? (int)shape[0] : 0;
+            if (shape[2] > 0) cfg_.rec_height = (int)shape[2];
+            fixed_width_ = shape[3] > 0 ? (int)shape[3] : 0;
+            if (cfg_.rec_height <= 0 || cfg_.rec_height > 256 ||
+                (int64_t)std::max(1, fixed_batch_) * cfg_.rec_height * std::max(32, fixed_width_) > max_rec_pixels) {
+                err = "识别模型输入超出单批次上限";
+                return false;
+            }
+        } catch (const Ort::Exception& e) {
+            err = std::string("读取识别模型尺寸失败: ") + e.what();
+            return false;
+        }
 
         if (!dict_.load(cfg.dict_path, e1)) { err = e1; return false; }
         loaded_ = true;
@@ -355,6 +376,9 @@ private:
     std::unique_ptr<Session> det_, rec_;
     Dictionary dict_;
     bool loaded_ = false;
+    int fixed_batch_ = 0, fixed_width_ = 0;
+    static constexpr int max_rec_width = 4096;
+    static constexpr int max_rec_pixels = 6 * 48 * 1280; // 不超过旧版默认最大批次
 
     std::vector<gt::Quad> detect(const gt::Image& img) {
         int src_h = img.h, src_w = img.w;
@@ -453,23 +477,29 @@ private:
         });
 
         const int H = cfg_.rec_height;
-        const int WMAX = cfg_.rec_max_width;
-        const size_t BATCH = 6; // PaddleOCR 默认 rec_batch_num
+        const int width_limit = std::min(max_rec_width, max_rec_pixels / H / std::max(1, fixed_batch_));
+        const int base_width = std::clamp(cfg_.rec_max_width, 32, width_limit);
+        const size_t batch_limit = fixed_batch_ ? fixed_batch_ : 6;
         std::vector<std::string> texts(crops.size());
         std::vector<double> confs(crops.size(), 0);
 
-        for (size_t b = 0; b < order.size(); b += BATCH) {
-            size_t end = std::min(order.size(), b + BATCH);
-            // 批次内最大宽高比
-            double max_ratio = (double)WMAX / H;
-            for (size_t k = b; k < end; ++k) {
-                const auto& c = crops[order[k]].img;
-                max_ratio = std::max(max_ratio, (double)c.w / c.h);
+        for (size_t b = 0; b < order.size();) {
+            // 动态识别模型的 320 是基准宽度。长行按实际宽高比展开，并减少同批行数，
+            // 避免把整段文字压扁或同时分配多个超宽的 CTC 输出。
+            size_t end = b;
+            int W = fixed_width_ ? fixed_width_ : base_width;
+            while (end < order.size() && end - b < batch_limit) {
+                const auto& c = crops[order[end]].img;
+                const int width = fixed_width_ ? fixed_width_ :
+                    (int)std::clamp(H * ((double)c.w / c.h), (double)base_width, (double)width_limit);
+                if (!fixed_batch_ && (end - b + 1) * H * width > max_rec_pixels) break;
+                W = width;
+                ++end;
             }
-            int W = std::min((int)(H * max_ratio), WMAX * 4);
-            W = std::max(W, 32);
 
-            std::vector<float> input((size_t)3 * H * W * (end - b), 0.0f);
+            // 固定批量模型的末批补零，只解码真实输入。
+            const size_t batch = fixed_batch_ ? batch_limit : end - b;
+            std::vector<float> input((size_t)3 * H * W * batch, 0.0f);
             for (size_t k = b; k < end; ++k) {
                 size_t bi = k - b;
                 const auto& c = crops[order[k]].img;
@@ -489,13 +519,15 @@ private:
                     }
                 }
             }
-            int64_t shape[4] = {(int64_t)(end - b), 3, H, W};
+            int64_t shape[4] = {(int64_t)batch, 3, H, W};
             Ort::MemoryInfo mi = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
             Ort::Value in = Ort::Value::CreateTensor<float>(mi, input.data(), input.size(), shape, 4);
             const char* inames[] = {rec_->in_name.c_str()};
             const char* onames[] = {rec_->out_name.c_str()};
             auto outs = rec_->sess->Run(Ort::RunOptions{nullptr}, inames, &in, 1, onames, 1);
             auto osh = outs[0].GetTensorTypeAndShapeInfo().GetShape();
+            if (osh.size() != 3 || osh[0] != shape[0] || osh[1] < 1 || osh[2] < 2)
+                throw std::runtime_error("识别模型输出尺寸不匹配");
             int T = (int)osh[1], C = (int)osh[2];
             const float* p = outs[0].GetTensorData<float>();
 
@@ -524,6 +556,7 @@ private:
                 texts[order[k]] = text;
                 confs[order[k]] = n_char ? sum_conf / n_char : 0;
             }
+            b = end;
         }
 
         for (size_t i = 0; i < crops.size(); ++i) {
@@ -722,7 +755,13 @@ int main(int argc, char** argv) {
             gt::Image img = gt::from_rgba(rgba.data(), w, h, stride);
 
             double det_ms = 0, rec_ms = 0;
-            auto lines = g_engine.recognize(img, &det_ms, &rec_ms);
+            std::vector<TextLine> lines;
+            try {
+                lines = g_engine.recognize(img, &det_ms, &rec_ms);
+            } catch (const std::exception& e) {
+                emit("{\"error\":\"" + json_escape(e.what()) + "\"}");
+                continue;
+            }
 
             std::ostringstream o;
             o << "{\"ok\":true,\"det_ms\":" << (long long)det_ms

@@ -36,6 +36,9 @@ struct SettingsRootView: View {
                 Label(tab.rawValue, systemImage: tab.icon)
                     .tag(tab)
             }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                SidebarUpdateButton()
+            }
             .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 240)
         } detail: {
             Group {
@@ -52,6 +55,30 @@ struct SettingsRootView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .navigationTitle("GerbeeTranslate 设置")
+    }
+}
+
+private struct SidebarUpdateButton: View {
+    @ObservedObject private var updates = UpdateChecker.shared
+
+    var body: some View {
+        Button(action: updates.check) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .foregroundStyle(.tint)
+                Text(updates.isChecking ? "正在检查…" : "检查更新")
+                Spacer(minLength: 0)
+                Text("v" + updates.currentVersion)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            .lineLimit(1)
+            .padding(.vertical, 4)
+        }
+        .buttonStyle(.bordered)
+        .disabled(updates.isChecking)
+        .help("查看 GitHub 上的最新正式版")
+        .padding(12)
     }
 }
 

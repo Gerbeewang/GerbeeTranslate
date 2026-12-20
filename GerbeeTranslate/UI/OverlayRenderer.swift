@@ -272,9 +272,9 @@ enum OverlayRenderer {
 
 
     /// 采样某个区域附近的背景色（用于决定译文文字颜色）
-    static func backgroundColor(of image: CGImage, around rect: CGRect) -> (r: CGFloat, g: CGFloat, b: CGFloat, luminance: CGFloat) {
+    private static func backgroundColor(of image: CGImage, pixels: CFData?, around rect: CGRect) -> (r: CGFloat, g: CGFloat, b: CGFloat, luminance: CGFloat) {
         let w = image.width, h = image.height
-        guard let data = image.dataProvider?.data,
+        guard let data = pixels,
               let ptr = CFDataGetBytePtr(data) else {
             return (1, 1, 1, 1)
         }
@@ -300,162 +300,174 @@ enum OverlayRenderer {
         return (r, g, b, lum)
     }
 
-    // MARK: - 译文排版
+    // MARK: - TextKit layout, in capture pixels with a top-left origin
 
+    /// Keep the same glyph metrics for the bitmap, the selectable overlay and its hit boxes.
     struct TextLayout {
-        var attributedString: NSAttributedString
-        var frame: CGRect
-        var fontSize: CGFloat
+        let id: Int
+        let storage: NSTextStorage
+        let container: NSTextContainer
+        let frame: CGRect
+        var angle: CGFloat
     }
 
-    /// 为一个文字区域排版译文：自动换行 + 自动调整字号，尽量贴合原文区域
-    static func layout(text: String, in region: CGRect, angle: CGFloat,
-                       fontName: String, maxFontSize: CGFloat, minFontSize: CGFloat,
-                       color: NSColor, isRTL: Bool, allowOverflow: Bool,
-                       availableHeight: CGFloat = .greatestFiniteMagnitude) -> TextLayout? {
-        guard !text.isEmpty, region.width > 2, region.height > 2 else { return nil }
-
-        // 原文高度决定基准字号
-        let baseSize = min(maxFontSize, max(minFontSize, region.height * 0.82))
-        // 译文通常比原文长：允许向下扩展
-        var candidateSizes: [CGFloat] = []
-        var s = baseSize
-        while s >= minFontSize {
-            candidateSizes.append(s)
-            s -= 1.0
-            if candidateSizes.count > 40 { break }
-        }
-
-        for size in candidateSizes {
-            let font = NSFont(name: fontName, size: size) ?? NSFont.systemFont(ofSize: size)
-            let para = NSMutableParagraphStyle()
-            para.lineBreakMode = .byWordWrapping
-            para.alignment = isRTL ? .right : .natural
-            para.lineSpacing = 0
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: font, .foregroundColor: color, .paragraphStyle: para,
-            ]
-            let attr = NSAttributedString(string: text, attributes: attrs)
-
-            // 目标宽度：原文宽度（保持原排版宽度）
-            let targetWidth = max(region.width, 40)
-            let bounding = attr.boundingRect(with: CGSize(width: targetWidth, height: .greatestFiniteMagnitude),
-                                             options: [.usesLineFragmentOrigin, .usesFontLeading])
-            // 允许高度方向溢出 1.6 倍（译文比原文长是常态）
-            let allowedHeight = min(availableHeight, region.height * (allowOverflow ? 1.6 : 1.05))
-            if bounding.height <= allowedHeight {
-                return TextLayout(attributedString: attr, frame: bounding, fontSize: size)
-            }
-        }
-        // 用最小字号兜底
-        let font = NSFont(name: fontName, size: minFontSize) ?? NSFont.systemFont(ofSize: minFontSize)
-        let para = NSMutableParagraphStyle()
-        para.lineBreakMode = .byWordWrapping
-        para.alignment = isRTL ? .right : .natural
-        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color, .paragraphStyle: para]
-        let attr = NSAttributedString(string: text, attributes: attrs)
-        let bounding = attr.boundingRect(with: CGSize(width: max(region.width, 40), height: .greatestFiniteMagnitude),
-                                         options: [.usesLineFragmentOrigin, .usesFontLeading])
-        return TextLayout(attributedString: attr, frame: bounding, fontSize: minFontSize)
-    }
-
-    // MARK: - 合成
-
-    /// 把译文绘制到图像上（原文已被修补）。
-    /// 返回合成后的图像与每段的可点击区域。
     struct Composite {
-        var image: CGImage
-        var hitRegions: [Int: CGRect]
+        let background: CGImage
+        let blocks: [TextLayout]
+        let image: CGImage
+        var hitRegions: [Int: CGRect] {
+            Dictionary(uniqueKeysWithValues: blocks.map { ($0.id, $0.frame) })
+        }
     }
 
-    static func composite(base: CGImage,
-                          lines: [OCRLine],
-                          translations: [Int: String],
-                          style: OverlayStyle) -> Composite? {
-        let w = base.width
-        // 先测量完整译文，再创建画布，避免文字已在 CGImage 内被截断。
-        var prepared: [(line: OCRLine, layout: TextLayout, rect: CGRect,
-                        bg: (r: CGFloat, g: CGFloat, b: CGFloat, luminance: CGFloat))] = []
-        var outputHeight = CGFloat(base.height)
-        var hit: [Int: CGRect] = [:]
-        for line in lines {
-            guard let text = translations[line.id], !text.isEmpty else { continue }
-            let region = line.boundingBox
-            let bg = backgroundColor(of: base, around: region)
-            // 文字颜色：背景暗则用亮色
-            let textColor: NSColor
-            if let custom = style.customTextColor {
-                textColor = custom
-            } else {
-                textColor = bg.luminance > 0.55
-                    ? NSColor(red: 0.08, green: 0.08, blue: 0.1, alpha: 1)
-                    : NSColor(red: 0.97, green: 0.97, blue: 0.98, alpha: 1)
-            }
+    @MainActor
+    private static func layout(_ text: String, line: OCRLine, slot: CGRect,
+                               color: NSColor, style: OverlayStyle) -> TextLayout {
+        let paragraph = OCRLineGrouper.isParagraph(line)
+        // The height of an entire paragraph is not a font size. Use a typical printed row.
+        let heights = (line.sourceRegions ?? [line.boundingBox]).map(\.height).sorted()
+        let rowHeight = heights.isEmpty ? line.lineHeight : heights[heights.count / 2]
+        let minimum = max(7, style.minFontSize * style.fontScale)
+        let preferred = max(minimum, min(style.maxFontSize, rowHeight * 0.82) * style.fontScale)
+        let container = NSTextContainer(size: CGSize(width: slot.width, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        container.widthTracksTextView = false
+        container.heightTracksTextView = false
+        let manager = NSLayoutManager()
+        manager.addTextContainer(container)
+        let storage = NSTextStorage()
+        storage.addLayoutManager(manager)
+        let format = NSMutableParagraphStyle()
+        format.alignment = style.isRTL ? .right : .natural
+        format.lineBreakMode = .byWordWrapping
 
-            guard let lay = layout(text: text, in: region, angle: line.angle,
-                                   fontName: style.fontName,
-                                   maxFontSize: style.maxFontSize * style.fontScale,
-                                   minFontSize: max(7, style.minFontSize * style.fontScale),
-                                   color: textColor, isRTL: style.isRTL,
-                                   allowOverflow: true,
-                                   availableHeight: max(0, CGFloat(base.height) - region.minY - 2)) else { continue }
-
-            // 绘制位置：左上对齐原文区域；译文比原文短时保持原起点
-            let drawRect = CGRect(x: region.minX, y: region.minY,
-                                  width: max(lay.frame.width, region.width),
-                                  height: ceil(lay.frame.height) + 2)
-            prepared.append((line, lay, drawRect, bg))
-            outputHeight = max(outputHeight, drawRect.maxY + 2)
-            hit[line.id] = drawRect
+        func measure(_ size: CGFloat) -> CGSize {
+            let font = NSFont(name: style.fontName, size: size) ?? NSFont.systemFont(ofSize: size)
+            format.lineSpacing = paragraph ? max(1, size * 0.16) : 0
+            storage.setAttributedString(NSAttributedString(string: text, attributes: [
+                .font: font, .foregroundColor: color, .paragraphStyle: format.copy()
+            ]))
+            manager.ensureLayout(for: container)
+            let used = manager.usedRect(for: container)
+            return CGSize(width: ceil(used.width), height: ceil(used.maxY))
         }
-        let h = Int(ceil(outputHeight))
+        func fits(_ size: CGSize) -> Bool {
+            size.width <= slot.width && size.height <= slot.height
+        }
+        var measured = measure(preferred)
+        if !fits(measured) {
+            var low = minimum, high = preferred
+            while high - low > 0.25 {
+                let mid = (low + high) / 2
+                if fits(measure(mid)) { low = mid } else { high = mid }
+            }
+            measured = measure(low)
+        }
+        let frame = CGRect(origin: slot.origin, size: CGSize(width: slot.width, height: max(1, measured.height)))
+        return TextLayout(id: line.id, storage: storage, container: container, frame: frame,
+                          angle: abs(line.angle) > 0.02 ? line.angle : 0)
+    }
+
+    @MainActor
+    static func composite(base: CGImage, lines: [OCRLine], translations: [Int: String],
+                          style: OverlayStyle) -> Composite? {
+        let bounds = CGRect(x: 0, y: 0, width: base.width, height: base.height)
+        let rows = lines.filter {
+            translations[$0.id]?.isEmpty == false && !$0.boundingBox.intersection(bounds).isEmpty
+        }.sorted { $0.boundingBox.minY < $1.boundingBox.minY }
+        let pixels = base.dataProvider?.data
+        var blocks: [TextLayout] = []
+        var backdrops: [(CGRect, NSColor)] = []
+        var bottom = bounds.maxY
+        for line in rows {
+            guard let text = translations[line.id] else { continue }
+            let region = line.boundingBox.intersection(bounds)
+            let paragraph = OCRLineGrouper.isParagraph(line)
+            let gap: CGFloat = paragraph ? 5 : 1
+            var left = floor(region.minX), right = ceil(region.maxX)
+            // Detector padding can cross a neighbour's box. Split it at their common edge.
+            for other in rows where other.id != line.id {
+                let b = other.boundingBox
+                let overlap = min(region.maxY, b.maxY) - max(region.minY, b.minY)
+                guard overlap > min(region.height, b.height) * 0.55 else { continue }
+                if b.midX > region.midX && b.minX < right {
+                    right = min(right, floor((region.maxX + b.minX) / 2))
+                } else if b.midX < region.midX && b.maxX > left {
+                    left = max(left, ceil((region.minX + b.maxX) / 2))
+                }
+            }
+            let minimumWidth = min(bounds.width, max(12, ceil(style.minFontSize * style.fontScale * 2)))
+            left = min(left, bounds.maxX - minimumWidth)
+            right = min(bounds.maxX, max(left + minimumWidth, right))
+            // Never paint over the next paragraph or into a different column. At the
+            // minimum size, move only subsequent intersecting blocks, preserving all text.
+            var top = floor(region.minY)
+            for item in blocks where item.frame.minX < right && item.frame.maxX > left {
+                top = max(top, item.frame.maxY + gap)
+            }
+            var limit = min(bounds.maxY, ceil(region.maxY + (paragraph ? min(10, region.height * 0.15) : region.height * 0.35)))
+            for next in rows where next.boundingBox.minY > region.midY {
+                let b = next.boundingBox
+                if b.minX < right && b.maxX > left { limit = min(limit, floor(b.minY) - gap) }
+            }
+            let slot = CGRect(x: left, y: top, width: right - left, height: max(1, limit - top))
+            let bg = backgroundColor(of: base, pixels: pixels, around: region)
+            let color = style.customTextColor ?? (bg.luminance > 0.55
+                ? NSColor(red: 0.08, green: 0.08, blue: 0.1, alpha: 1)
+                : NSColor(red: 0.97, green: 0.97, blue: 0.98, alpha: 1))
+            var item = layout(text, line: line, slot: slot, color: color, style: style)
+            if item.angle != 0 {
+                let rotated = CGRect(origin: .zero, size: item.frame.size)
+                    .applying(CGAffineTransform(rotationAngle: item.angle))
+                    .offsetBy(dx: left, dy: top)
+                if !bounds.contains(rotated) || rows.contains(where: {
+                    $0.id != line.id && $0.boundingBox.intersects(rotated)
+                }) {
+                    item.angle = 0
+                }
+            }
+            blocks.append(item)
+            bottom = max(bottom, item.frame.maxY)
+            if paragraph || item.frame.maxY > region.maxY + 2 {
+                let fill = NSColor(red: bg.r, green: bg.g, blue: bg.b, alpha: style.backdropOpacity)
+                backdrops.append((paragraph ? region.union(item.frame) : item.frame, fill))
+            }
+        }
+
+        let w = base.width, h = Int(ceil(bottom))
         guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
                                   space: CGColorSpaceCreateDeviceRGB(),
                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-        // 只保留原文字的修补区域，其余像素透明；底层软件继续实时显示。
-        // CGImage 的裁剪坐标从左上开始，CGContext 的绘图坐标从左下开始。
-        let sourceBounds = CGRect(x: 0, y: 0, width: w, height: base.height)
-        for line in lines {
-            for sourceRegion in line.sourceRegions ?? [line.boundingBox] {
-                let rect = sourceRegion.insetBy(dx: -2, dy: -2).integral.intersection(sourceBounds)
-                guard !rect.isNull, !rect.isEmpty, let patch = base.cropping(to: rect) else { continue }
+        for line in rows {
+            for source in line.sourceRegions ?? [line.boundingBox] {
+                let rect = source.insetBy(dx: -2, dy: -2).integral.intersection(bounds)
+                guard !rect.isEmpty, let patch = base.cropping(to: rect) else { continue }
                 ctx.draw(patch, in: CGRect(x: rect.minX, y: CGFloat(h) - rect.maxY,
                                           width: rect.width, height: rect.height))
             }
         }
         NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
         ctx.translateBy(x: 0, y: CGFloat(h))
         ctx.scaleBy(x: 1, y: -1)
         NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
-        for item in prepared {
-            let line = item.line, lay = item.layout, drawRect = item.rect, bg = item.bg
-            let region = line.boundingBox
-            // 译文过长时加柔和半透明底，避免压到下方内容看不清
-            if lay.frame.height > region.height * 1.15 || lay.frame.width > region.width * 1.05 {
-                let pad: CGFloat = 3
-                let bgRect = drawRect.insetBy(dx: -pad, dy: -pad)
-                let path = NSBezierPath(rect: bgRect)
-                NSColor(red: bg.r, green: bg.g, blue: bg.b, alpha: style.backdropOpacity).setFill()
-                path.fill()
-            }
-
-            // 旋转绘制（保持原文方向）
-            if abs(line.angle) > 0.02 {
-                ctx.saveGState()
-                ctx.translateBy(x: region.minX, y: region.minY)
-                ctx.rotate(by: line.angle)
-                lay.attributedString.draw(with: CGRect(x: 0, y: 0, width: lay.frame.width, height: lay.frame.height),
-                                          options: [.usesLineFragmentOrigin, .usesFontLeading])
-                ctx.restoreGState()
-            } else {
-                lay.attributedString.draw(with: drawRect,
-                                          options: [.usesLineFragmentOrigin, .usesFontLeading])
-            }
+        // Paint all backgrounds first. A later paragraph must never erase an earlier glyph.
+        for (rect, color) in backdrops {
+            ctx.setFillColor(color.cgColor)
+            ctx.fill(rect)
         }
-        NSGraphicsContext.restoreGraphicsState()
-        AppPaths.log("overlay layout source=\(base.width)x\(base.height) output=\(w)x\(h) regions=\(prepared.count)")
-        guard let img = ctx.makeImage() else { return nil }
-        return Composite(image: img, hitRegions: hit)
+        guard let background = ctx.makeImage() else { return nil }
+        for block in blocks {
+            guard let manager = block.container.layoutManager else { continue }
+            ctx.saveGState()
+            ctx.translateBy(x: block.frame.minX, y: block.frame.minY)
+            ctx.rotate(by: block.angle)
+            manager.drawGlyphs(forGlyphRange: manager.glyphRange(for: block.container), at: .zero)
+            ctx.restoreGState()
+        }
+        guard let image = ctx.makeImage() else { return nil }
+        AppPaths.log("overlay layout source=\(base.width)x\(base.height) output=\(w)x\(h) regions=\(blocks.count)")
+        return Composite(background: background, blocks: blocks, image: image)
     }
 }
 

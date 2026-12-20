@@ -197,7 +197,14 @@ final class TranslationCoordinator: ObservableObject {
 
         var warnings: [String] = []
         var translations: [Int: String] = [:]
-        for batch in Self.batches(lines, characterLimit: budget) {
+        // A full page can exceed the local context even when the API character
+        // limit allows it. Leave room for the prompt and completion on each call.
+        var batchLimit = budget
+        if engine == .local && lines.contains(where: OCRLineGrouper.isParagraph) {
+            let llm = LocalLLMService.shared
+            batchLimit = min(budget, max(256, llm.contextLength / 3), max(256, llm.maxTokens))
+        }
+        for batch in Self.batches(lines, characterLimit: batchLimit) {
             let parsed = try await infer(batch)
             if parsed.missingIDs.isEmpty {
                 for (index, line) in batch.enumerated() {

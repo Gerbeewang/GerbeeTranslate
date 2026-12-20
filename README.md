@@ -8,9 +8,9 @@ A native macOS screenshot translator for Apple Silicon, with local OCR, local la
 
 ## 下载与安装
 
-下载最新版 `GerbeeTranslate-1.1.2-arm64.dmg` 后打开镜像，将 `GerbeeTranslate.app` 拖入「应用程序」，然后按下方的首次配置授权、导入模型或配置 API。安装包包含推理运行库，模型权重需单独获取。 [最新版](https://github.com/Gerbeewang/GerbeeTranslate/releases/latest) · [发布记录](https://github.com/Gerbeewang/GerbeeTranslate/releases)
+下载最新版 `GerbeeTranslate-1.1.3-arm64.dmg` 后打开镜像，将 `GerbeeTranslate.app` 拖入「应用程序」，然后按下方的首次配置授权、导入模型或配置 API。安装包包含推理运行库，模型权重需单独获取。 [最新版](https://github.com/Gerbeewang/GerbeeTranslate/releases/latest) · [发布记录](https://github.com/Gerbeewang/GerbeeTranslate/releases)
 
-安装后可在「设置 → 常规」或菜单栏选择「检查更新」，查看 GitHub 最新正式版本并前往发布页下载。
+在设置窗口左下角点击「检查更新」，可查看 GitHub 最新正式版并前往发布页下载。常规页和菜单栏也保留了这个入口。
 
 公开安装包采用 Ad-hoc 签名，未经 Apple 公证。首次启动时 macOS 可能要求手动确认。请按 Release 附带的 `SHA256SUMS.txt` 核对下载文件，并查看 Apple 的打开说明。 [Apple 支持](https://support.apple.com/zh-cn/102445)
 
@@ -26,9 +26,14 @@ A native macOS screenshot translator for Apple Silicon, with local OCR, local la
 
 ⌃⇧ 表示 Control + Shift。上表为当前源码的默认值，可在「设置 → 常规」修改。升级时会替换旧默认快捷键，自定义组合会保留。
 
-截图译文以无边框的局部覆盖显示，画布默认鼠标穿透，可继续操作下方软件。按住 **Option** 显示临时操作工具栏；也可从菜单选择“查看截图译文…”查看、复制完整译文。按 **Esc** 或选择“清除截图译文”关闭覆盖。
+截图译文会覆盖在原文位置。密集正文按段落换行，双栏文档分栏排版。需要复制时，可直接在原位操作。
 
-单次截图翻译会在滚动、切换窗口或操作源界面时移除旧覆盖，以免错位。需要翻译新内容时，再按 ⌃⇧Q。
+- 在段落内拖选文字后按 **⌘C**，或单击选中整段后按 **⌘C**。
+- 在译文上点右键，可复制所选文字、本段或全部译文，也可打开详情继续追问。
+- 按住 **Option** 显示临时工具栏，按 **Esc** 清除覆盖，恢复操作下方软件。
+- 如果放大字体后译文超出屏幕底部，在译文区域内滚动即可阅读剩余内容。
+
+滚动原页面、切换应用或操作源界面时会移除单次截图覆盖，以免错位。需要翻译新内容时，再按 ⌃⇧Q。
 
 划词翻译时，可在浮窗顶部切换目标语言，应用会用同一段原文重新翻译。划词和截图分别记住上次选择的语言，选择「自动」可恢复自动判断。
 
@@ -49,7 +54,7 @@ AI 对话可以随时打开。输入例如「目标在项目管理里是什么�
 ```bash
 bash Scripts/bootstrap_dependencies.sh
 SIGN_MODE=adhoc bash Scripts/build_all.sh
-open build/GerbeeTranslate-1.1.2.dmg
+open build/GerbeeTranslate-1.1.3.dmg
 ```
 
 在打开的 DMG 中，把 `GerbeeTranslate.app` 拖入“应用程序”，然后启动。**构建不会自动安装**；脚本生成 DMG 后会清理中间 `.app`，请通过 DMG 安装。

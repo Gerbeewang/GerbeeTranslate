@@ -1,22 +1,112 @@
 import Foundation
 import CoreGraphics
 
-/// Only joins close, nearly horizontal fragments with matching baselines and text heights.
-/// It does not join wrapped lines, rotated text, or fragments across a repeated column gutter.
+/// Merge fragments on a baseline for both OCR modes. Only still screenshots combine printed rows.
 enum OCRLineGrouper {
-    static func mergeAdjacentFragments(_ input: [OCRLine]) -> [OCRLine] {
+    /// Screenshot OCR reports printed rows. Translate wrapped prose together so that the
+    /// model can finish a sentence and the overlay can wrap it to the target language.
+    static func paragraphs(_ lines: [OCRLine], characterLimit: Int = 900) -> [OCRLine] {
+        guard lines.count > 1 else { return lines }
+        let rows = mergeAdjacentFragments(lines, prose: true, characterLimit: characterLimit)
+        var used = Set<Int>()
+        var result: [OCRLine] = []
+        let order = rows.indices.sorted { rows[$0].boundingBox.minY < rows[$1].boundingBox.minY }
+        for i in order where !used.contains(i) {
+            used.insert(i)
+            var block = rows[i], last = block
+            var count = 1
+            while isHorizontal(last), !containsRTL(last.text) {
+                let a = last.boundingBox
+                // Short controls, headings and individual table cells stay independent.
+                guard a.width >= a.height * 8, last.text.count >= 12,
+                      a.width >= block.boundingBox.width * 0.57 else { break }
+                if a.width < block.boundingBox.width * 0.83,
+                   let end = last.text.last, ".!?。！？".contains(end) { break }
+                guard let j = order.first(where: { j in
+                    if used.contains(j) { return false }
+                    let b = rows[j].boundingBox
+                    return b.midY > a.midY + a.height * 0.60 && b.midY < a.midY + a.height * 1.85 &&
+                        b.maxX > a.minX && b.minX < a.maxX
+                }) else { break }
+                let next = rows[j], b = next.boundingBox
+                let h = (a.height + b.height) * 0.5
+                let indent = a.minX - b.minX
+                guard next.appGroup == last.appGroup, isHorizontal(next), !containsRTL(next.text),
+                      h > 0, abs(a.height - b.height) <= h * 0.31,
+                      b.midY - a.midY <= h * 1.64,
+                      abs(indent) <= h * 0.70 || (count == 1 && indent > 0 && indent <= h * 2),
+                      b.width <= block.boundingBox.width * 1.28,
+                      !next.text.hasPrefix("•"), !next.text.hasPrefix("●"),
+                      !next.text.hasPrefix("- "), !next.text.hasPrefix("– "),
+                      next.text.range(of: #"^(?:\d+[.)、]|\[\d+\])\s"#, options: .regularExpression) == nil else { break }
+                let bounds = block.boundingBox.union(b)
+                // Do not absorb an adjacent column or span over a separate label.
+                guard !rows.indices.contains(where: { k in
+                    k != j && !used.contains(k) && bounds.contains(CGPoint(x: rows[k].boundingBox.midX,
+                                                                            y: rows[k].boundingBox.midY))
+                }) else { break }
+                let text = block.text.hasSuffix("-") || block.text.hasSuffix("‑")
+                    ? block.text + next.text : joinText(block.text, next.text)
+                guard text.count <= characterLimit else { break }
+                block = OCRLine(id: block.id, text: text,
+                                confidence: min(block.confidence, next.confidence),
+                                quad: [CGPoint(x: bounds.minX, y: bounds.minY),
+                                       CGPoint(x: bounds.maxX, y: bounds.minY),
+                                       CGPoint(x: bounds.maxX, y: bounds.maxY),
+                                       CGPoint(x: bounds.minX, y: bounds.maxY)],
+                                appGroup: block.appGroup,
+                                sourceRegions: (block.sourceRegions ?? [block.boundingBox]) +
+                                    (next.sourceRegions ?? [b]))
+                last = next
+                count += 1
+                used.insert(j)
+            }
+            result.append(block)
+        }
+        // Column order only for prose with a continuous vertical gutter. Ordinary UI
+        // rows keep the recognizer's order, including minor baseline differences.
+        result.sort { $0.id < $1.id }
+        let ordered = result.sorted { $0.boundingBox.minX < $1.boundingBox.minX }
+        var edge = ordered[0].boundingBox.maxX
+        for i in ordered.indices.dropFirst() {
+            let rect = ordered[i].boundingBox
+            if rect.minX > edge,
+               ordered[..<i].contains(where: isParagraph),
+               ordered[i...].contains(where: isParagraph) {
+                result = ordered[..<i].sorted { $0.id < $1.id } + ordered[i...].sorted { $0.id < $1.id }
+                break
+            }
+            edge = max(edge, rect.maxX)
+        }
+        return result.enumerated().map { index, value in
+            var line = value
+            line.id = index + 1
+            return line
+        }
+    }
+
+    static func isParagraph(_ line: OCRLine) -> Bool {
+        guard let parts = line.sourceRegions, let first = parts.first else { return false }
+        return parts.contains { $0.midY - first.midY > 0.55 * first.height }
+    }
+
+    static func mergeAdjacentFragments(_ input: [OCRLine], prose: Bool = false,
+                                       characterLimit: Int = .max) -> [OCRLine] {
         var consumed = Set<Int>()
         var groups: [(firstIndex: Int, line: OCRLine)] = []
         // Geometry decides adjacency; the earliest input index preserves the engine's reading order.
         for index in input.indices.sorted(by: { input[$0].boundingBox.minX < input[$1].boundingBox.minX }) {
             guard !consumed.contains(index) else { continue }
             var members = [index]
+            var length = input[index].text.count
             var last = index
             consumed.insert(index)
             while let next = input.indices.filter({ candidate in
                 !consumed.contains(candidate) &&
-                    canJoin(input[last], input[candidate], all: input)
+                    canJoin(input[last], input[candidate], all: input, prose: prose)
             }).min(by: { input[$0].boundingBox.minX < input[$1].boundingBox.minX }) {
+                length += 1 + input[next].text.count
+                guard length <= characterLimit else { break }
                 members.append(next)
                 consumed.insert(next)
                 last = next
@@ -44,7 +134,7 @@ enum OCRLineGrouper {
         }
     }
 
-    private static func canJoin(_ left: OCRLine, _ right: OCRLine, all: [OCRLine]) -> Bool {
+    private static func canJoin(_ left: OCRLine, _ right: OCRLine, all: [OCRLine], prose: Bool) -> Bool {
         guard left.appGroup == right.appGroup, aligned(left, right),
               !containsRTL(left.text), !containsRTL(right.text) else { return false }
         let a = left.boundingBox, b = right.boundingBox
@@ -54,7 +144,13 @@ enum OCRLineGrouper {
         // Expanded detector boxes may slightly overlap. Large overlaps indicate duplicate detections.
         guard gap >= -0.25 * height else { return false }
         let continuation = beginsWithOpeningBracket(right.text) || hasUnclosedBracket(left.text)
-        guard gap <= height * (continuation ? 0.7 : 0.35) else { return false }
+        let longFragments = prose && min(a.width, b.width) > height * 6
+        guard gap <= height * (continuation || longFragments ? 0.7 : 0.35) else { return false }
+        if longFragments, gap > 0, all.contains(where: { row in
+            let box = row.boundingBox
+            return abs(box.minX - b.minX) < height * 0.4 && abs(box.midY - b.midY) > height * 0.7 &&
+                abs(box.midY - b.midY) < height * 5
+        }) { return false }
         return !crossesRepeatedGutter(left, right, all: all)
     }
 

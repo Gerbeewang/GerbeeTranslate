@@ -68,4 +68,4 @@ DEPENDENCY_CACHE_DIR="$PWD/.build/dependency-check/cache" \
 
 不要只替换 dylib 而保留旧头文件。当前 LLM Helper 使用 b13068 的 `llama_batch_ext_*` 和 `llama_process` 接口，旧版接口不兼容。更改版本时需同步更新归档 URL、完整校验值、头文件、动态库版本名称和打包脚本，并实际运行 OCR / LLM Helper 与应用流程。
 
-模型权重不属于以上构建依赖。它们由用户单独下载或导入，适用各自模型仓库的许可证；本项目的开源许可证不替代模型许可证。
+模型权重不属于以上构建依赖。它们由用户单独下载或导入，适用各自模型仓库的许可证；本项目的许可证不替代模型许可证。

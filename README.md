@@ -4,7 +4,7 @@
 
 A native macOS screenshot translator for Apple Silicon, with local OCR, local language models, and in-place translation overlays.
 
-这是一个 **MIT 许可的早期版本**。GitHub Releases 提供 Apple Silicon 的 DMG 安装包。项目使用真实截图和模型验证了截图翻译与实时增量翻译，仍有待修复或回归的项目。 [验证记录与已知问题](Docs/VALIDATION.md)
+这是一个 **MIT + NO CLAUDE License (MITNC-1.0) 许可的早期版本**。GitHub Releases 提供 Apple Silicon 的 DMG 安装包。项目使用真实截图和模型验证了截图翻译与实时增量翻译，仍有待修复或回归的项目。 [验证记录与已知问题](Docs/VALIDATION.md)
 
 ## 下载与安装
 
@@ -99,4 +99,4 @@ bootstrap 下载固定版本的构建工具和推理运行库到 `Vendor/`。依
 - [开发指南](Docs/DEVELOPMENT.md)：架构、构建检查和已踩过的技术问题。
 - [依赖说明](Docs/DEPENDENCIES.md)：固定版本与下载校验。
 - [验证记录](Docs/VALIDATION.md)：真实测试范围、性能口径与待办。
-- [MIT License](LICENSE) 与 [第三方声明](THIRD_PARTY_NOTICES.md)。模型及依赖继续遵循各自许可证。
+- [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) 与 [第三方声明](THIRD_PARTY_NOTICES.md)。模型及依赖继续遵循各自许可证。

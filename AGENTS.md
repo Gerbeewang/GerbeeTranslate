@@ -3,8 +3,26 @@
 ## 每次修改后的强制流程
 
 1. **验证**：改完代码必须做一次快速冒烟验证（见下方「本地冒烟检查」），至少保证编译通过；涉及翻译链路时按 `Docs/DEVELOPMENT.md` 用真实截图、真实 OCR 与真实模型验证。
-2. **自动同步 Git**：验证通过后立即把本次相关改动提交到本地 Git（`git add -A` 仅限本次改动的文件；不要提交 `Docs/icon_*.png` 等无关未跟踪文件时先确认），提交信息用中文或 conventional commit 均可，但必须准确描述改动。**这一步无需询问，直接执行。**
-3. **询问 GitHub**：本地提交完成后，询问用户"是否推送到 GitHub？"，得到明确同意后才执行 `git push origin main`。未经确认不得 push，不得 force push，不得推送 tag 或创建 Release。
+2. **更新版本号**：每次代码改动都要按下方「版本号规则」更新版本号，并与本次改动一起同步进 Git。**这一步无需询问（大版本除外）。**
+3. **自动同步 Git**：验证通过后立即把本次相关改动提交到本地 Git（`git add -A` 仅限本次改动的文件；不要提交 `Docs/icon_*.png` 等无关未跟踪文件时先确认），提交信息用中文或 conventional commit 均可，但必须准确描述改动。**这一步无需询问，直接执行。**
+4. **询问 GitHub**：本地提交完成后，询问用户"是否推送到 GitHub？"，得到明确同意后才执行 `git push origin main`。未经确认不得 push，不得 force push，不得推送 tag 或创建 Release。
+
+## 版本号规则
+
+版本号格式为 `主版本.次版本.修订号`（`v0.0.0`），当前版本以 `GerbeeTranslate/Resources/Info.plist` 的 `CFBundleShortVersionString` 为准。
+
+- **修 bug**：修订号（末尾）加 1，如 `1.1.4 → 1.1.5`。
+- **加功能**：次版本（中间）加 1，如 `1.1.4 → 1.2.0`。
+- **大版本更新**：是否升级主版本号由你判断并**先询问用户**，得到确认后再改。
+- 每次升版本同时把 `CFBundleVersion`（构建号）加 1。
+
+需要同步修改的位置（保持四处一致）：
+- `GerbeeTranslate/Resources/Info.plist`（`CFBundleShortVersionString` + `CFBundleVersion`）
+- `Helpers/OCRHelper/Info.plist`、`Helpers/LLMHelper/Info.plist`
+- `project.yml` 三个 target 的 `CFBundleShortVersionString` 与 `CFBundleVersion`
+- `README.md` 中硬编码的版本号（如下载文件名、构建命令）
+
+版本号变更必须和代码改动放在同一个本地提交里。
 
 > 如果验证失败，先修复再提交；不要提交半成品。若工作区有与本次修改无关的未提交内容，只提交本次相关文件，并在回复中说明。
 

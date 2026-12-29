@@ -21,8 +21,11 @@ enum OCRLineGrouper {
                 guard a.width >= a.height * 8,
                       (geometryOnly || last.text.count >= 12),
                       a.width >= block.boundingBox.width * 0.57 else { break }
-                if !geometryOnly, a.width < block.boundingBox.width * 0.83,
-                   let end = last.text.last, ".!?。！？".contains(end) { break }
+                if geometryOnly {
+                    // 纯几何模式下无标点信息：明显短于段落宽度的行通常是段尾，同时限制单段最大行数防止整页合并
+                    if count >= 12 || a.width < block.boundingBox.width * 0.80 { break }
+                } else if a.width < block.boundingBox.width * 0.83,
+                          let end = last.text.last, ".!?。！？".contains(end) { break }
                 guard let j = order.first(where: { j in
                     if used.contains(j) { return false }
                     let b = rows[j].boundingBox

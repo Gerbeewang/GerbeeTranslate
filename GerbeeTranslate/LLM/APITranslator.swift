@@ -136,12 +136,17 @@ final class APITranslator: Sendable {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw APIError.badResponse(String(data: data.prefix(300), encoding: .utf8) ?? "")
         }
-        // 兼容 OpenAI / 多数第三方实现
+        // 兼容 OpenAI / 多数第三方实现（含多模态接口可能返回的 content 数组结构）
         if let choices = obj["choices"] as? [[String: Any]],
            let first = choices.first {
-            if let message = first["message"] as? [String: Any],
-               let content = message["content"] as? String {
-                return content
+            if let message = first["message"] as? [String: Any] {
+                if let content = message["content"] as? String {
+                    return content
+                }
+                if let parts = message["content"] as? [[String: Any]] {
+                    let joined = parts.compactMap { $0["text"] as? String }.joined()
+                    if !joined.isEmpty { return joined }
+                }
             }
             if let text = first["text"] as? String { return text }
         }

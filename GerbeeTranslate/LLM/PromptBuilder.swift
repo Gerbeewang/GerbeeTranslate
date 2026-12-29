@@ -105,8 +105,8 @@ enum PromptBuilder {
 
             if !promptContext.glossary.isEmpty {
                 let hintLower = glossaryFilterHint.lowercased()
-                let relevant = hintLower.isEmpty
-                    ? Dictionary(uniqueKeysWithValues: Array(promptContext.glossary.prefix(30)))
+                let relevant: [String: String] = hintLower.isEmpty
+                    ? Dictionary(uniqueKeysWithValues: promptContext.glossary.sorted { $0.key < $1.key }.prefix(30).map { ($0.key, $0.value) })
                     : promptContext.glossary.filter { hintLower.contains($0.key.lowercased()) }
                 if !relevant.isEmpty {
                     payload["glossary"] = relevant

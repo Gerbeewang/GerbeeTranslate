@@ -133,6 +133,23 @@ final class TranslationDispatcher: ObservableObject {
                                 backend: OCRService.shared.backendDescription)
     }
 
+    /// 截图视觉直传翻译（Apple Vision 纯几何定位文字框，截图直传多模态 API 识图并翻译）
+    func translateScreenshotWithVision(image: CGImage,
+                                       lines: [OCRLine],
+                                       target: Language?,
+                                       apiConfigID: UUID?,
+                                       context: AppContext?,
+                                       sequence: Int,
+                                       trace: String = "") async throws -> ScreenshotResult {
+        let output = try await TranslationCoordinator.shared.translateWithVision(
+            image: image, lines: lines, target: target, context: context,
+            apiConfigID: apiConfigID, trace: trace
+        )
+        return ScreenshotResult(lines: output.lines, translations: output.translations,
+                                warnings: output.warnings,
+                                backend: "多模态视觉 API")
+    }
+
     // MARK: - 目标语言决策
 
     /// 按规则决定目标语言：

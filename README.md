@@ -8,7 +8,7 @@ A native macOS screenshot translator for Apple Silicon, with local OCR, local la
 
 ## 下载与安装
 
-下载最新版 `GerbeeTranslate-1.2.0-arm64.dmg` 后打开镜像，将 `GerbeeTranslate.app` 拖入「应用程序」，然后按下方的首次配置授权、导入模型或配置 API。安装包包含推理运行库，模型权重需单独获取。 [最新版](https://github.com/Gerbeewang/GerbeeTranslate/releases/latest) · [国内镜像](http://www.gerbee.top:18888/mirror/) · [发布记录](https://github.com/Gerbeewang/GerbeeTranslate/releases)
+下载最新版 `GerbeeTranslate-1.3.0-arm64.dmg` 后打开镜像，将 `GerbeeTranslate.app` 拖入「应用程序」，然后按下方的首次配置授权、导入模型或配置 API。安装包包含推理运行库，模型权重需单独获取。 [最新版](https://github.com/Gerbeewang/GerbeeTranslate/releases/latest) · [国内镜像](http://www.gerbee.top:18888/mirror/) · [发布记录](https://github.com/Gerbeewang/GerbeeTranslate/releases)
 
 从 **v1.1.4** 起，点击设置窗口左下角、常规页或菜单栏中的「检查更新」。有新版时，点「一键更新」即可下载、校验、安装并自动重启。下载期间可取消。更新只替换应用包，保留已安装的模型、API 配置、翻译历史和快捷键。从 **v1.2.0** 起，检查与下载更新优先连接 GitHub，超过 10 秒无响应或失败时自动切换至国内镜像站（`http://www.gerbee.top:18888/mirror/Gerbeewang/GerbeeTranslate/`），并强制校验 `SHA256SUMS.txt` 与发布签名。
 
@@ -56,7 +56,7 @@ AI 对话可以随时打开。输入例如「目标在项目管理里是什么�
 ```bash
 bash Scripts/bootstrap_dependencies.sh
 SIGN_MODE=adhoc bash Scripts/build_all.sh
-open build/GerbeeTranslate-1.2.0.dmg
+open build/GerbeeTranslate-1.3.0.dmg
 ```
 
 在打开的 DMG 中，把 `GerbeeTranslate.app` 拖入“应用程序”，然后启动。**构建不会自动安装**；脚本生成 DMG 后会清理中间 `.app`，请通过 DMG 安装。
@@ -88,7 +88,7 @@ bootstrap 下载固定版本的构建工具和推理运行库到 `Vendor/`。依
 
 选择本地引擎时，OCR 和语言模型推理均在本机 Helper 进程中执行，翻译文字和截图不会通过这条推理路径发送给远端服务。首次依赖下载、模型下载会访问相应托管服务。点击「检查更新」会请求 GitHub 的最新正式版信息，选择「一键更新」后才下载签名和安装包。更新过程不会上传截图或译文。
 
-选择 API 引擎时，OCR 仍在本地执行，识别出的文字或选中文字、翻译提示词会发送到你配置的 API 端点。启用“发送上下文到 API”时，还会附带应用名称、Bundle ID、窗口标题及适用的领域说明、术语等上下文；**当前该开关默认开启**，可在上下文设置中关闭。当前 API 翻译请求不包含截图图片。API Key 存在 macOS Keychain，普通配置文件保存端点、模型名称等设置。
+选择 API 引擎时，默认仍先在本地执行 OCR，仅将识别出的文字或选中文字与翻译提示词发送到你配置的 API 端点（不上传截图）。如果你在单个 API 配置中显式开启了**「支持视觉识图（截图直传图片）」**，单次截图翻译会跳过本地 ONNX OCR，仅使用系统 Apple Vision 定位文字框，并将带编号标框的截图直接发送给所选多模态 API 识图并翻译（保留像素级原位覆盖，同时识别准确度更高、本地资源占用更低）；实时滚动翻译仍使用本地 OCR 增量缓存。启用“发送上下文到 API”时，还会附带应用名称、Bundle ID、窗口标题及适用的领域说明、术语等上下文；**当前该开关默认开启**，可在上下文设置中关闭。API Key 存在 macOS Keychain，普通配置文件保存端点、模型名称等设置。
 
 模型、配置、手动翻译记录、缓存和日志保存在用户的 `~/Library/Application Support/GerbeeTranslate/`。删除 `.app` 不会删除这些数据。运行阶段日志写入 `Logs/gerbee.log`；日志和缓存可能包含模型路径、应用信息或错误详情，分享前请检查。诊断用截图和译文 PNG **默认关闭**，只有显式启用 `diagnostics.captureImages` 才会保存；OCR 处理仍会使用本地临时缓存。
 

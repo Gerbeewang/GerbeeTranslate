@@ -5,9 +5,9 @@ import CoreGraphics
 enum OCRLineGrouper {
     /// Screenshot OCR reports printed rows. Translate wrapped prose together so that the
     /// model can finish a sentence and the overlay can wrap it to the target language.
-    static func paragraphs(_ lines: [OCRLine], characterLimit: Int = 900) -> [OCRLine] {
+    static func paragraphs(_ lines: [OCRLine], characterLimit: Int = 900, geometryOnly: Bool = false) -> [OCRLine] {
         guard lines.count > 1 else { return lines }
-        let rows = mergeAdjacentFragments(lines, prose: true, characterLimit: characterLimit)
+        let rows = mergeAdjacentFragments(lines, prose: true, characterLimit: characterLimit, geometryOnly: geometryOnly)
         var used = Set<Int>()
         var result: [OCRLine] = []
         let order = rows.indices.sorted { rows[$0].boundingBox.minY < rows[$1].boundingBox.minY }
@@ -18,9 +18,10 @@ enum OCRLineGrouper {
             while isHorizontal(last), !containsRTL(last.text) {
                 let a = last.boundingBox
                 // Short controls, headings and individual table cells stay independent.
-                guard a.width >= a.height * 8, last.text.count >= 12,
+                guard a.width >= a.height * 8,
+                      (geometryOnly || last.text.count >= 12),
                       a.width >= block.boundingBox.width * 0.57 else { break }
-                if a.width < block.boundingBox.width * 0.83,
+                if !geometryOnly, a.width < block.boundingBox.width * 0.83,
                    let end = last.text.last, ".!?。！？".contains(end) { break }
                 guard let j = order.first(where: { j in
                     if used.contains(j) { return false }
@@ -36,9 +37,11 @@ enum OCRLineGrouper {
                       b.midY - a.midY <= h * 1.64,
                       abs(indent) <= h * 0.70 || (count == 1 && indent > 0 && indent <= h * 2),
                       b.width <= block.boundingBox.width * 1.28,
-                      !next.text.hasPrefix("•"), !next.text.hasPrefix("●"),
-                      !next.text.hasPrefix("- "), !next.text.hasPrefix("– "),
-                      next.text.range(of: #"^(?:\d+[.)、]|\[\d+\])\s"#, options: .regularExpression) == nil else { break }
+                      geometryOnly || (
+                        !next.text.hasPrefix("•") && !next.text.hasPrefix("●") &&
+                        !next.text.hasPrefix("- ") && !next.text.hasPrefix("– ") &&
+                        next.text.range(of: #"^(?:\d+[.)、]|\[\d+\])\s"#, options: .regularExpression) == nil
+                      ) else { break }
                 let bounds = block.boundingBox.union(b)
                 // Do not absorb an adjacent column or span over a separate label.
                 guard !rows.indices.contains(where: { k in
@@ -91,7 +94,8 @@ enum OCRLineGrouper {
     }
 
     static func mergeAdjacentFragments(_ input: [OCRLine], prose: Bool = false,
-                                       characterLimit: Int = .max) -> [OCRLine] {
+                                       characterLimit: Int = .max,
+                                       geometryOnly: Bool = false) -> [OCRLine] {
         var consumed = Set<Int>()
         var groups: [(firstIndex: Int, line: OCRLine)] = []
         // Geometry decides adjacency; the earliest input index preserves the engine's reading order.
@@ -103,7 +107,7 @@ enum OCRLineGrouper {
             consumed.insert(index)
             while let next = input.indices.filter({ candidate in
                 !consumed.contains(candidate) &&
-                    canJoin(input[last], input[candidate], all: input, prose: prose)
+                    canJoin(input[last], input[candidate], all: input, prose: prose, geometryOnly: geometryOnly)
             }).min(by: { input[$0].boundingBox.minX < input[$1].boundingBox.minX }) {
                 length += 1 + input[next].text.count
                 guard length <= characterLimit else { break }
@@ -134,7 +138,8 @@ enum OCRLineGrouper {
         }
     }
 
-    private static func canJoin(_ left: OCRLine, _ right: OCRLine, all: [OCRLine], prose: Bool) -> Bool {
+    private static func canJoin(_ left: OCRLine, _ right: OCRLine, all: [OCRLine], prose: Bool,
+                                geometryOnly: Bool = false) -> Bool {
         guard left.appGroup == right.appGroup, aligned(left, right),
               !containsRTL(left.text), !containsRTL(right.text) else { return false }
         let a = left.boundingBox, b = right.boundingBox
@@ -145,8 +150,10 @@ enum OCRLineGrouper {
         guard gap >= -0.25 * height else { return false }
         let continuation = beginsWithOpeningBracket(right.text) || hasUnclosedBracket(left.text)
         let longFragments = prose && min(a.width, b.width) > height * 6
-        guard gap <= height * (continuation || longFragments ? 0.7 : 0.35) else { return false }
-        if longFragments, gap > 0, all.contains(where: { row in
+        // 纯几何检测（VNDetectTextRectanglesRequest）容易在全角标点（如“：”“—”）或宽空格处断框，适当放宽水平合并阈值
+        let maxGapRatio: CGFloat = geometryOnly ? 1.9 : (continuation || longFragments ? 0.7 : 0.35)
+        guard gap <= height * maxGapRatio else { return false }
+        if (longFragments || geometryOnly), gap > 0, all.contains(where: { row in
             let box = row.boundingBox
             return abs(box.minX - b.minX) < height * 0.4 && abs(box.midY - b.midY) > height * 0.7 &&
                 abs(box.midY - b.midY) < height * 5

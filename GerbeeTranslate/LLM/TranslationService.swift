@@ -1,3 +1,5 @@
+import AppKit
+import CoreGraphics
 import Foundation
 
 /// 本地 LLM 服务：管理 llama.cpp Helper 进程与推理参数。
@@ -149,6 +151,202 @@ final class TranslationCoordinator: ObservableObject {
         var warnings: [String]
         var rawModelOutput: String
         var usedEngine: TranslationTask.EngineChoice
+    }
+
+    struct VisionOutput {
+        /// 更新后的文字块（保留有效文字块，并用多模态模型读取到的更准确原文覆盖 line.text）
+        var lines: [OCRLine]
+        var translations: [Int: String]
+        var warnings: [String]
+        var rawModelOutput: String
+    }
+
+    /// 若当前所选模型为开启「视觉识图」的 API 配置，则返回该配置；否则返回 nil。
+    func visionAPIConfig(for selection: ModelSelection) -> APIConfig? {
+        guard case .api(let configID) = selection else { return nil }
+        let store = APIConfigStore.shared
+        guard let config = configID.map({ store.config(id: $0) }) ?? store.defaultConfig,
+              config.supportsVision else {
+            return nil
+        }
+        return config
+    }
+
+    /// 多模态视觉直传翻译（Set-of-Mark）：
+    /// 仅使用本地 Apple Vision 定位文字框，直接把带编号标框的截图发送给多模态 API 识图并翻译，不发送本地 OCR 原文。
+    func translateWithVision(image: CGImage,
+                             lines: [OCRLine],
+                             target: Language?,
+                             context: AppContext?,
+                             apiConfigID: UUID?,
+                             trace: String = "") async throws -> VisionOutput {
+        guard !lines.isEmpty else {
+            return VisionOutput(lines: [], translations: [:], warnings: [], rawModelOutput: "")
+        }
+        let store = APIConfigStore.shared
+        let config = apiConfigID.map { store.config(id: $0) } ?? store.defaultConfig
+        guard let config else {
+            throw NSError(domain: "Translation", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "未找到所选 API。请在「设置 → API」中添加配置。"
+            ])
+        }
+
+        let selection: ModelSelection = .api(configID: config.id)
+        let includeContext = shouldIncludeContext(for: selection)
+        let promptContext = PromptContext.make(from: context,
+                                               useGlossary: AppContextDetector.shared.useGlossary)
+        let globalCustom = customSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseVisionPrompt = globalCustom.isEmpty
+            ? PromptBuilder.defaultVisionSystemPrompt
+            : globalCustom + "\n\n" + PromptBuilder.defaultVisionSystemPrompt
+        let baseSystem = PromptBuilder.buildSystemPrompt(base: baseVisionPrompt, target: target,
+                                                         promptContext: promptContext,
+                                                         includeContext: includeContext)
+        let perConfigCustom = config.customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let system = perConfigCustom.isEmpty ? baseSystem : perConfigCustom + "\n\n" + baseSystem
+
+        // 单次标框数量过多会增加视觉辨认负担并超出 max_tokens，按最多 36 块分批
+        let maxBoxesPerBatch = 36
+        var batches: [[OCRLine]] = []
+        var offset = 0
+        while offset < lines.count {
+            let end = min(lines.count, offset + maxBoxesPerBatch)
+            batches.append(Array(lines[offset..<end]))
+            offset = end
+        }
+
+        var rawResponses: [String] = []
+        var warnings: [String] = []
+        var translations: [Int: String] = [:]
+        var recognizedSources: [Int: String] = [:]
+        var skippedIDs = Set<Int>()
+
+        for (batchIndex, batch) in batches.enumerated() {
+            try Task.checkCancellation()
+            var numbered = batch
+            for i in numbered.indices { numbered[i].id = i + 1 }
+            let payload = try VisionSetOfMark.makePayload(image: image, lines: numbered)
+
+            if UserDefaults.standard.bool(forKey: "diagnostics.captureImages"),
+               let png = NSBitmapImageRep(cgImage: payload.annotatedImage).representation(using: .png, properties: [:]) {
+                let suffix = batches.count > 1 ? "-\(batchIndex + 1)" : ""
+                let url = AppPaths.logs.appendingPathComponent("som-\(trace.isEmpty ? "vision" : trace)\(suffix).png")
+                try? png.write(to: url)
+            }
+
+            let hintText = batch.map(\.text).joined(separator: " ")
+            let userText = PromptBuilder.buildVisionUserMessage(
+                expectedIDs: numbered.map(\.id),
+                includesOriginalImage: payload.includesOriginalImage,
+                target: target,
+                promptContext: promptContext,
+                includeContext: includeContext,
+                glossaryFilterHint: hintText
+            )
+
+            AppPaths.log("[视觉API \(trace)] batch=\(batchIndex + 1)/\(batches.count) boxes=\(numbered.count) images=\(payload.imageDataURLs.count) bytes=\(payload.encodedBytes) model=\(config.modelID)")
+            let raw = try await api.translateVision(
+                APITranslator.VisionRequest(
+                    system: system,
+                    userText: userText,
+                    imageDataURLs: payload.imageDataURLs,
+                    temperature: config.temperature,
+                    maxTokens: config.maxTokens
+                ),
+                config: config
+            )
+            try Task.checkCancellation()
+            rawResponses.append(raw)
+
+            let parsed = TranslationParser.parse(raw, expectedIDs: numbered.map(\.id))
+            if parsed.missingIDs.isEmpty {
+                for (index, line) in batch.enumerated() {
+                    let localID = index + 1
+                    if parsed.skippedIDs.contains(localID) {
+                        skippedIDs.insert(line.id)
+                    } else if let text = parsed.translations[localID] {
+                        translations[line.id] = text
+                        if let src = parsed.sources[localID] {
+                            recognizedSources[line.id] = src
+                        }
+                    }
+                }
+                warnings += parsed.warnings
+                continue
+            }
+
+            // 保留已成功解析的条目，仅对缺失的少量框做局部裁剪重试，避免整图重复上传
+            let missingSet = Set(parsed.missingIDs)
+            for (index, line) in batch.enumerated() {
+                let localID = index + 1
+                if parsed.skippedIDs.contains(localID) {
+                    skippedIDs.insert(line.id)
+                    continue
+                }
+                if !missingSet.contains(localID), let text = parsed.translations[localID] {
+                    translations[line.id] = text
+                    if let src = parsed.sources[localID] {
+                        recognizedSources[line.id] = src
+                    }
+                    continue
+                }
+                try Task.checkCancellation()
+                AppPaths.log("[视觉API \(trace)] retry single crop id=\(line.id)")
+                var single = line
+                single.id = 1
+                let cropPayload = try VisionSetOfMark.makeSingleCropPayload(image: image, line: single)
+                let cropUser = PromptBuilder.buildVisionUserMessage(
+                    expectedIDs: [1],
+                    includesOriginalImage: cropPayload.includesOriginalImage,
+                    target: target,
+                    promptContext: promptContext,
+                    includeContext: includeContext,
+                    glossaryFilterHint: line.text
+                )
+                let retryRaw = try await api.translateVision(
+                    APITranslator.VisionRequest(
+                        system: system,
+                        userText: cropUser,
+                        imageDataURLs: cropPayload.imageDataURLs,
+                        temperature: config.temperature,
+                        maxTokens: min(config.maxTokens, 1024)
+                    ),
+                    config: config
+                )
+                try Task.checkCancellation()
+                rawResponses.append(retryRaw)
+                let retryParsed = TranslationParser.parse(retryRaw, expectedIDs: [1])
+                if retryParsed.skippedIDs.contains(1) {
+                    skippedIDs.insert(line.id)
+                } else if let translated = retryParsed.translations[1] {
+                    translations[line.id] = translated
+                    if let src = retryParsed.sources[1] {
+                        recognizedSources[line.id] = src
+                    }
+                } else {
+                    throw NSError(domain: "Translation", code: 2, userInfo: [
+                        NSLocalizedDescriptionKey: "多模态模型未返回第 \(line.id) 处区域的译文，单独重试后仍失败。请确认所选模型支持图片输入后重试。"
+                    ])
+                }
+            }
+        }
+
+        // 用多模态模型直接看图识别出的更准确原文替换粗略检测结果，并过滤掉非文字框
+        let finalLines: [OCRLine] = lines.compactMap { line in
+            guard !skippedIDs.contains(line.id), translations[line.id] != nil else { return nil }
+            var updated = line
+            if let src = recognizedSources[line.id], !src.isEmpty {
+                updated.text = src
+            }
+            return updated
+        }
+
+        return VisionOutput(
+            lines: finalLines,
+            translations: translations,
+            warnings: warnings,
+            rawModelOutput: rawResponses.joined(separator: "\n")
+        )
     }
 
     /// 执行翻译

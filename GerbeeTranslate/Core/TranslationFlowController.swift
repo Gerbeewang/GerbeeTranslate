@@ -185,24 +185,32 @@ final class TranslationFlowController: ObservableObject {
             return
         }
 
-        // 5) OCR
-        stage = "OCR 开始"
-        logStage(stage)
-        statusText = "正在识别文字…"
+        let selectionModel = ModelSelection.current()
+        let visionConfig = TranslationCoordinator.shared.visionAPIConfig(for: selectionModel)
+        let useVisionAPI = visionConfig != nil
+
+        // 5) 区域定位 / OCR
+        stage = useVisionAPI ? "区域定位开始" : "OCR 开始"
+        logStage("\(stage) useVisionAPI=\(useVisionAPI)")
+        statusText = useVisionAPI ? "正在定位文字区域…" : "正在识别文字…"
         OverlayWindowController.shared.showLoading(image: image, screenRect: sel.rect,
-                                                   scale: sel.scale, message: "正在识别文字…", ownerPID: frontmost.pid,
+                                                   scale: sel.scale,
+                                                   message: useVisionAPI ? "正在定位文字区域…" : "正在识别文字…",
+                                                   ownerPID: frontmost.pid,
                                                    onDismiss: cancelWork)
         var presentationGeneration = OverlayWindowController.shared.presentationGeneration
         let lines: [OCRLine]
         do {
-            let r = try await OCRService.shared.recognize(image)
+            let r = useVisionAPI
+                ? try await OCRService.shared.detectRegionsForVision(image)
+                : try await OCRService.shared.recognize(image)
             guard !Task.isCancelled else { return }
             let limit = ToolbarPreferences.shared.engine == .api
                 ? min(900, TranslationCoordinator.shared.maxContextChars) : 900
-            lines = OCRLineGrouper.paragraphs(r.lines, characterLimit: limit)
-            logStage("OCR 排版 rows=\(r.lines.count) blocks=\(lines.count)")
-            stage = "OCR 完成"
-            logStage("OCR 完成：\(lines.count) lines, backend=\(r.backend), det=\(r.detMs)ms rec=\(r.recMs)ms")
+            lines = OCRLineGrouper.paragraphs(r.lines, characterLimit: limit, geometryOnly: useVisionAPI)
+            logStage("排版 rows=\(r.lines.count) blocks=\(lines.count)")
+            stage = useVisionAPI ? "区域定位完成" : "OCR 完成"
+            logStage("\(stage)：\(lines.count) lines, backend=\(r.backend), det=\(r.detMs)ms rec=\(r.recMs)ms")
         } catch {
             guard !Task.isCancelled else { return }
             logStage("失败 stage=\(stage) error=\(error)")
@@ -213,17 +221,17 @@ final class TranslationFlowController: ObservableObject {
             }
             OverlayWindowController.shared.close()
             presentError(error.localizedDescription)
-            lastSummary = "OCR 失败：\(error.localizedDescription)"
+            lastSummary = "\(useVisionAPI ? "区域定位" : "OCR")失败：\(error.localizedDescription)"
             return
         }
 
         guard OverlayWindowController.shared.isVisible,
               OverlayWindowController.shared.presentationGeneration == presentationGeneration else {
-            logStage("源界面已变化，丢弃过期 OCR 结果")
+            logStage("源界面已变化，丢弃过期检测结果")
             return
         }
         guard !lines.isEmpty else {
-            logStage("OCR 结果为空")
+            logStage("未检测到文字区域")
             OverlayWindowController.shared.close()
             presentError("未识别到文字。请尝试框选包含清晰文字的区域。")
             lastSummary = "未识别到文字"
@@ -235,27 +243,48 @@ final class TranslationFlowController: ObservableObject {
 
         // 7) 目标语言与引擎
         let prefs = ToolbarPreferences.shared
-        let allText = lines.map(\.text).joined(separator: " ")
+        let visionTarget: Language? = prefs.userPickedLanguage ? prefs.targetLanguage : nil
         let target = TranslationDispatcher.resolveTarget(
             userPicked: prefs.userPickedLanguage, current: prefs.targetLanguage,
-            sourceText: allText
+            sourceText: lines.map(\.text).joined(separator: " ")
         )
-        let selectionModel = ModelSelection.current()
 
-        stage = "翻译开始"
-        logStage("翻译开始 lines=\(lines.count) target=\(target) engine=\(selectionModel.engine)")
-        statusText = "正在翻译…"
+        stage = useVisionAPI ? "视觉识图翻译开始" : "翻译开始"
+        logStage("\(stage) lines=\(lines.count) target=\(useVisionAPI ? (visionTarget?.rawValue ?? "auto") : target.rawValue) engine=\(selectionModel.engine) vision=\(useVisionAPI)")
+        statusText = useVisionAPI ? "正在识图并翻译…" : "正在翻译…"
         OverlayWindowController.shared.showLoading(image: image, screenRect: sel.rect,
-                                                   scale: sel.scale, message: "正在翻译 \(lines.count) 段文字…", ownerPID: frontmost.pid,
+                                                   scale: sel.scale,
+                                                   message: useVisionAPI
+                                                       ? "正在识图翻译 \(lines.count) 处…"
+                                                       : "正在翻译 \(lines.count) 段文字…",
+                                                   ownerPID: frontmost.pid,
                                                    onDismiss: cancelWork)
         presentationGeneration = OverlayWindowController.shared.presentationGeneration
 
         do {
-            let result = try await TranslationDispatcher.shared.translateScreenshot(
-                lines: lines, target: target, engine: selectionModel.engine,
-                apiConfigID: selectionModel.apiConfigID,
-                context: context, sequence: sequence, localModelID: selectionModel.localModelID
-            )
+            let result: TranslationDispatcher.ScreenshotResult
+            if useVisionAPI {
+                result = try await TranslationDispatcher.shared.translateScreenshotWithVision(
+                    image: image, lines: lines, target: visionTarget,
+                    apiConfigID: selectionModel.apiConfigID,
+                    context: context, sequence: sequence, trace: trace
+                )
+            } else {
+                result = try await TranslationDispatcher.shared.translateScreenshot(
+                    lines: lines, target: target, engine: selectionModel.engine,
+                    apiConfigID: selectionModel.apiConfigID,
+                    context: context, sequence: sequence, localModelID: selectionModel.localModelID
+                )
+            }
+            let effectiveTarget: Language
+            if useVisionAPI, visionTarget == nil {
+                let recognizedSource = result.lines.map(\.text).joined(separator: " ")
+                effectiveTarget = recognizedSource.isEmpty
+                    ? .simplifiedChinese
+                    : Language.defaultTarget(forSourceText: recognizedSource)
+            } else {
+                effectiveTarget = target
+            }
             stage = "翻译完成"
             logStage("翻译完成 translations=\(result.translations.count) ids=\(result.translations.keys.sorted()) warnings=\(result.warnings)")
             guard !Task.isCancelled, TranslationDispatcher.shared.isCurrent(sequence) else {
@@ -268,17 +297,26 @@ final class TranslationFlowController: ObservableObject {
                 logStage("源界面已变化，丢弃过期译文")
                 return
             }
+            guard !result.lines.isEmpty, !result.translations.isEmpty else {
+                logStage("视觉模型判定选区内无有效文字")
+                OverlayWindowController.shared.close()
+                presentError("未在框选区域中识别到可翻译文字。")
+                lastSummary = "未识别到文字"
+                return
+            }
             // 8) 原文位置覆盖译文
             stage = "渲染开始"
             logStage(stage)
             statusText = "正在渲染译文…"
             try renderOverlay(image: image, lines: result.lines, translations: result.translations,
-                          screenRect: sel.rect, scale: sel.scale, target: target,
+                          screenRect: sel.rect, scale: sel.scale, target: effectiveTarget,
                           warnings: result.warnings, trace: trace, ownerPID: frontmost.pid,
                           context: context, selection: selectionModel)
             stage = "渲染调用返回"
             logStage(stage)
-            lastSummary = "截图翻译完成（\(lines.count) 段）"
+            lastSummary = useVisionAPI
+                ? "视觉识图翻译完成（\(result.lines.count) 处）"
+                : "截图翻译完成（\(result.lines.count) 段）"
         } catch {
             guard !Task.isCancelled else { return }
             logStage("失败 stage=\(stage) error=\(error)")

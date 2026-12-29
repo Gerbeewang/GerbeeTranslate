@@ -67,10 +67,16 @@ struct APIConfig: Codable, Identifiable, Hashable {
     var temperature: Double
     var maxTokens: Int
     var isDefault: Bool
+    /// 是否支持视觉识图（单次截图时跳过本地 OCR 识别，仅用系统 Vision 定位文字框并将图片直传多模态 API）
+    var supportsVision: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, baseURL, modelID, customPrompt, temperature, maxTokens, isDefault, supportsVision
+    }
 
     init(id: UUID = UUID(), name: String, baseURL: String, modelID: String,
          customPrompt: String = "", temperature: Double = 0.2, maxTokens: Int = 2048,
-         isDefault: Bool = false) {
+         isDefault: Bool = false, supportsVision: Bool = false) {
         self.id = id
         self.name = name
         self.baseURL = baseURL
@@ -79,6 +85,20 @@ struct APIConfig: Codable, Identifiable, Hashable {
         self.temperature = temperature
         self.maxTokens = maxTokens
         self.isDefault = isDefault
+        self.supportsVision = supportsVision
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        baseURL = try c.decode(String.self, forKey: .baseURL)
+        modelID = try c.decode(String.self, forKey: .modelID)
+        customPrompt = try c.decodeIfPresent(String.self, forKey: .customPrompt) ?? ""
+        temperature = try c.decodeIfPresent(Double.self, forKey: .temperature) ?? 0.2
+        maxTokens = try c.decodeIfPresent(Int.self, forKey: .maxTokens) ?? 2048
+        isDefault = try c.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
+        supportsVision = try c.decodeIfPresent(Bool.self, forKey: .supportsVision) ?? false
     }
 
     /// Keychain 中的键名

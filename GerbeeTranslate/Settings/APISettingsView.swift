@@ -72,7 +72,7 @@ struct APISettingsView: View {
 
             Section("上下文与隐私") {
                 Toggle("API 模式下发送应用上下文", isOn: $detector.sendContextToAPI)
-                Text("开启后可附带应用名称、专业领域、窗口标题、相关术语和附近文字。原始截图保留在本机。")
+                Text("开启后可附带应用名称、专业领域、窗口标题、相关术语和附近文字。未开启「视觉识图」的配置仅发送文字，不上传截图；开启「视觉识图」后，单次截图区域将附带编号标框直接发送给所选多模态 API 识别并翻译。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 LabeledContent("每次翻译原文字数上限") {
@@ -152,6 +152,15 @@ struct APIConfigRow: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Color.accentColor.opacity(0.15))
+                        .cornerRadius(4)
+                }
+                if config.supportsVision {
+                    Label("视觉识图", systemImage: "eye")
+                        .font(.system(size: 10))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.purple.opacity(0.15))
+                        .foregroundStyle(.purple)
                         .cornerRadius(4)
                 }
                 if config.hasAPIKey {
@@ -265,6 +274,10 @@ struct APIConfigEditor: View {
                             }
                         }
                     }
+                    Toggle("支持视觉识图（截图直传图片）", isOn: $config.supportsVision)
+                    Text("开启后，单次截图翻译仅用系统 Apple Vision 定位文字框，直接将带编号标框的截图发送给多模态 API 识别并翻译，无需启动本地 ONNX OCR；需所选模型支持图片输入（如 GPT-4o、Gemini、Claude、Qwen-VL）。实时滚动翻译仍使用本地 OCR 增量缓存。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 Section("参数") {

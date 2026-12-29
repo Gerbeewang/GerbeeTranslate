@@ -12,15 +12,33 @@ enum TranslationParser {
 
     struct ParseResult {
         var translations: [Int: String]
+        /// 多模态识图模式下模型读取到的原文（可选，存在时用于更新原文显示与追问上下文）
+        var sources: [Int: String] = [:]
+        /// 模型明确标记为非文字/空区域的 ID（不计入缺失，也不做原位擦除）
+        var skippedIDs: Set<Int> = []
         var warnings: [String]
         /// 未能对应的 OCR 行 ID
         var missingIDs: [Int]
+
+        init(translations: [Int: String],
+             sources: [Int: String] = [:],
+             skippedIDs: Set<Int> = [],
+             warnings: [String],
+             missingIDs: [Int]) {
+            self.translations = translations
+            self.sources = sources
+            self.skippedIDs = skippedIDs
+            self.warnings = warnings
+            self.missingIDs = missingIDs
+        }
     }
 
     /// 从模型输出中提取并解析翻译结果
     static func parse(_ raw: String, expectedIDs: [Int], sourceTexts: [Int: String] = [:]) -> ParseResult {
         var warnings: [String] = []
         var result: [Int: String] = [:]
+        var sources: [Int: String] = [:]
+        var skippedIDs = Set<Int>()
 
         // 1) 剥离思考过程与代码块标记
         var text = stripThinking(raw)
@@ -71,6 +89,23 @@ enum TranslationParser {
                 continue
             }
 
+            // 多模态识图模式下，若模型明确指出该框并非文字（如图标/噪点），跳过而不视为缺失
+            if (item["empty"] as? Bool) == true || (item["skip"] as? Bool) == true {
+                skippedIDs.insert(validID)
+                seen.insert(validID)
+                continue
+            }
+
+            for sourceKey in ["source", "original"] {
+                if let s = item[sourceKey] as? String {
+                    let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        sources[validID] = trimmed
+                        break
+                    }
+                }
+            }
+
             // 译文字段兼容多种命名
             var translation: String?
             for key in ["translation", "text", "translated", "result", "value", "content"] {
@@ -101,11 +136,12 @@ enum TranslationParser {
             seen.insert(validID)
         }
 
-        let missing = expectedIDs.filter { result[$0] == nil }.sorted()
+        let missing = expectedIDs.filter { result[$0] == nil && !skippedIDs.contains($0) }.sorted()
         if !missing.isEmpty {
             warnings.append("缺少 \(missing.count) 条译文（ID: \(missing.prefix(8).map(String.init).joined(separator: ","))\(missing.count > 8 ? "…" : "")）")
         }
-        return ParseResult(translations: result, warnings: warnings, missingIDs: missing)
+        return ParseResult(translations: result, sources: sources, skippedIDs: skippedIDs,
+                           warnings: warnings, missingIDs: missing)
     }
 
     private static func translationItems(in json: Any) -> (items: [[String: Any]], usesInputFormat: Bool) {

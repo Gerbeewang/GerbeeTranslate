@@ -72,6 +72,68 @@ final class OCRService: ObservableObject {
         }
     }
 
+    /// 视觉 API 直传专用：仅用系统 Apple Vision 纯几何文本框检测（VNDetectTextRectanglesRequest）。
+    /// 不启动 ONNX Helper、不加载任何文字识别/语言模型，通常 5~20 ms 完成，仅返回像素级文字框位置；
+    /// 文字识别与翻译全部交由多模态 API 看图完成。
+    func detectRegionsForVision(_ image: CGImage) async throws -> Result {
+        let raw = try await Task.detached(priority: .userInitiated) {
+            let start = Date()
+            let handler = VNImageRequestHandler(cgImage: image, options: [:])
+            let request = VNDetectTextRectanglesRequest()
+            request.reportCharacterBoxes = false
+            try handler.perform([request])
+            let observations = request.results ?? []
+
+            var lines: [OCRLine] = []
+            let w = CGFloat(image.width), h = CGFloat(image.height)
+            for obs in observations {
+                // Vision 坐标：左下原点，归一化；转换为左上原点的像素坐标并保留四边形顶点（支持旋转文字）
+                let rawQuad = [
+                    CGPoint(x: obs.topLeft.x * w, y: (1 - obs.topLeft.y) * h),
+                    CGPoint(x: obs.topRight.x * w, y: (1 - obs.topRight.y) * h),
+                    CGPoint(x: obs.bottomRight.x * w, y: (1 - obs.bottomRight.y) * h),
+                    CGPoint(x: obs.bottomLeft.x * w, y: (1 - obs.bottomLeft.y) * h),
+                ]
+                let rawLine = OCRLine(id: 0, text: "", confidence: Double(obs.confidence), quad: rawQuad)
+                // 过滤极小噪点框
+                guard rawLine.boundingBox.width >= 4, rawLine.boundingBox.height >= 4 else { continue }
+                // VNDetectTextRectanglesRequest 框紧贴字形上下沿，按字高适度外扩以完整覆盖降部笔画（g/p/y）及背景修补边界
+                let padX = max(2, rawLine.lineHeight * 0.10)
+                let padY = max(2, rawLine.lineHeight * 0.14)
+                let expandedQuad = Self.expandQuad(rawQuad, padX: padX, padY: padY, maxWidth: w, maxHeight: h)
+                lines.append(OCRLine(id: 0, text: "", confidence: Double(obs.confidence), quad: expandedQuad))
+            }
+            let ms = Int(Date().timeIntervalSince(start) * 1000)
+            return (lines, ms)
+        }.value
+        try Task.checkCancellation()
+        var lines = sortReadingOrder(raw.0)
+        lines = OCRLineGrouper.mergeAdjacentFragments(lines, geometryOnly: true)
+        backendDescription = "Apple Vision（纯几何定位）"
+        return Result(lines: lines, detMs: raw.1, recMs: 0, backend: backendDescription)
+    }
+
+    /// 沿四边形自身主轴与法向适度外扩（保留旋转角度并裁剪到图像范围内）
+    private nonisolated static func expandQuad(_ quad: [CGPoint], padX: CGFloat, padY: CGFloat,
+                                               maxWidth: CGFloat, maxHeight: CGFloat) -> [CGPoint] {
+        guard quad.count == 4 else { return quad }
+        let dx = quad[1].x - quad[0].x, dy = quad[1].y - quad[0].y
+        let lenX = hypot(dx, dy)
+        let ux = lenX > 0 ? dx / lenX : 1
+        let uy = lenX > 0 ? dy / lenX : 0
+        let nx = quad[3].x - quad[0].x, ny = quad[3].y - quad[0].y
+        let lenY = hypot(nx, ny)
+        let vx = lenY > 0 ? nx / lenY : 0
+        let vy = lenY > 0 ? ny / lenY : 1
+
+        let offsets: [(CGFloat, CGFloat)] = [(-padX, -padY), (padX, -padY), (padX, padY), (-padX, padY)]
+        return zip(quad, offsets).map { pt, off in
+            let x = min(max(0, pt.x + ux * off.0 + vx * off.1), maxWidth)
+            let y = min(max(0, pt.y + uy * off.0 + vy * off.1), maxHeight)
+            return CGPoint(x: x, y: y)
+        }
+    }
+
     // MARK: - ONNX Runtime Helper
 
     private func recognizeWithONNX(_ image: CGImage) async throws -> Result {
@@ -172,37 +234,43 @@ final class OCRService: ObservableObject {
 
     // MARK: - Apple Vision
 
-    private func recognizeWithVision(_ image: CGImage) async throws -> Result {
-        let start = Date()
-        let handler = VNImageRequestHandler(cgImage: image, options: [:])
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = true
-        // 不限制语言，让 Vision 自动检测
-        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR",
-                                        "fr-FR", "de-DE", "es-ES", "it-IT", "pt-BR", "ru-RU"]
-        try handler.perform([request])
-        let observations = request.results ?? []
+    private func recognizeWithVision(_ image: CGImage,
+                                     languageCorrection: Bool = true,
+                                     backendLabel: String = "Apple Vision") async throws -> Result {
+        let raw = try await Task.detached(priority: .userInitiated) {
+            let start = Date()
+            let handler = VNImageRequestHandler(cgImage: image, options: [:])
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .accurate
+            request.usesLanguageCorrection = languageCorrection
+            // 不限制语言，让 Vision 自动检测
+            request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR",
+                                            "fr-FR", "de-DE", "es-ES", "it-IT", "pt-BR", "ru-RU"]
+            try handler.perform([request])
+            let observations = request.results ?? []
 
-        var lines: [OCRLine] = []
-        let w = CGFloat(image.width), h = CGFloat(image.height)
-        for obs in observations {
-            guard let candidate = obs.topCandidates(1).first else { continue }
-            let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { continue }
-            // Vision 坐标：左下原点，归一化；转换为左上原点的像素坐标
-            let bb = obs.boundingBox
-            let x0 = bb.minX * w, y0 = (1 - bb.maxY) * h
-            let x1 = bb.maxX * w, y1 = (1 - bb.minY) * h
-            let quad = [CGPoint(x: x0, y: y0), CGPoint(x: x1, y: y0),
-                        CGPoint(x: x1, y: y1), CGPoint(x: x0, y: y1)]
-            lines.append(OCRLine(id: 0, text: text, confidence: Double(candidate.confidence), quad: quad))
-        }
+            var lines: [OCRLine] = []
+            let w = CGFloat(image.width), h = CGFloat(image.height)
+            for obs in observations {
+                guard let candidate = obs.topCandidates(1).first else { continue }
+                let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
+                // Vision 坐标：左下原点，归一化；转换为左上原点的像素坐标
+                let bb = obs.boundingBox
+                let x0 = bb.minX * w, y0 = (1 - bb.maxY) * h
+                let x1 = bb.maxX * w, y1 = (1 - bb.minY) * h
+                let quad = [CGPoint(x: x0, y: y0), CGPoint(x: x1, y: y0),
+                            CGPoint(x: x1, y: y1), CGPoint(x: x0, y: y1)]
+                lines.append(OCRLine(id: 0, text: text, confidence: Double(candidate.confidence), quad: quad))
+            }
+            let ms = Int(Date().timeIntervalSince(start) * 1000)
+            return (lines, ms)
+        }.value
+        try Task.checkCancellation()
         // 阅读顺序：先按行再按列
-        lines = sortReadingOrder(lines)
+        var lines = sortReadingOrder(raw.0)
         lines = mergeAdjacentFragments(lines)
-        let ms = Int(Date().timeIntervalSince(start) * 1000)
-        return Result(lines: lines, detMs: ms, recMs: 0, backend: "Apple Vision")
+        return Result(lines: lines, detMs: raw.1, recMs: 0, backend: backendLabel)
     }
 
     /// 阅读顺序排序：同一行的 y 中心接近时按 x 排序

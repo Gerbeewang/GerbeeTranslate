@@ -8,9 +8,9 @@ A native macOS screenshot translator for Apple Silicon, with local OCR, local la
 
 ## 下载与安装
 
-下载最新版 `GerbeeTranslate-1.1.4-arm64.dmg` 后打开镜像，将 `GerbeeTranslate.app` 拖入「应用程序」，然后按下方的首次配置授权、导入模型或配置 API。安装包包含推理运行库，模型权重需单独获取。 [最新版](https://github.com/Gerbeewang/GerbeeTranslate/releases/latest) · [发布记录](https://github.com/Gerbeewang/GerbeeTranslate/releases)
+下载最新版 `GerbeeTranslate-1.2.0-arm64.dmg` 后打开镜像，将 `GerbeeTranslate.app` 拖入「应用程序」，然后按下方的首次配置授权、导入模型或配置 API。安装包包含推理运行库，模型权重需单独获取。 [最新版](https://github.com/Gerbeewang/GerbeeTranslate/releases/latest) · [国内镜像](http://www.gerbee.top:18888/mirror/) · [发布记录](https://github.com/Gerbeewang/GerbeeTranslate/releases)
 
-从 **v1.1.4** 起，点击设置窗口左下角、常规页或菜单栏中的「检查更新」。有新版时，点「一键更新」即可下载、校验、安装并自动重启。下载期间可取消。更新只替换应用包，保留已安装的模型、API 配置、翻译历史和快捷键。
+从 **v1.1.4** 起，点击设置窗口左下角、常规页或菜单栏中的「检查更新」。有新版时，点「一键更新」即可下载、校验、安装并自动重启。下载期间可取消。更新只替换应用包，保留已安装的模型、API 配置、翻译历史和快捷键。从 **v1.2.0** 起，检查与下载更新优先连接 GitHub，超过 10 秒无响应或失败时自动切换至国内镜像站（`http://www.gerbee.top:18888/mirror/Gerbeewang/GerbeeTranslate/`），并强制校验 `SHA256SUMS.txt` 与发布签名。
 
 v1.1.3 及更早的版本需要先手动安装一次新版。请从有写入权限的文件夹运行应用，不能直接在 DMG 内更新。公开包使用 Ad-hoc 签名，macOS 可能要求重新授权辅助功能或屏幕录制。
 
@@ -56,7 +56,7 @@ AI 对话可以随时打开。输入例如「目标在项目管理里是什么�
 ```bash
 bash Scripts/bootstrap_dependencies.sh
 SIGN_MODE=adhoc bash Scripts/build_all.sh
-open build/GerbeeTranslate-1.1.4.dmg
+open build/GerbeeTranslate-1.2.0.dmg
 ```
 
 在打开的 DMG 中，把 `GerbeeTranslate.app` 拖入“应用程序”，然后启动。**构建不会自动安装**；脚本生成 DMG 后会清理中间 `.app`，请通过 DMG 安装。

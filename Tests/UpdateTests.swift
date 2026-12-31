@@ -97,7 +97,11 @@ struct UpdateTests {
         let digest = "sha256:" + rawSHA
         let asset = UpdateRelease.Asset(name: image.lastPathComponent, size: Int64(data.count), digest: digest, state: "uploaded")
         let sig = UpdateRelease.Asset(name: asset.name + ".sig", size: Int64(signature.count), digest: nil, state: "uploaded")
-        let version = String(asset.name.dropFirst("GerbeeTranslate-".count).dropLast("-arm64.dmg".count))
+        let version = image.lastPathComponent
+            .replacingOccurrences(of: "GerbeeTranslate-", with: "")
+            .replacingOccurrences(of: "-universal.dmg", with: "")
+            .replacingOccurrences(of: "-arm64.dmg", with: "")
+        precondition(version != image.lastPathComponent)
         let tag = "v" + version
         let sumsText = "\(rawSHA)  \(asset.name)\n0000000000000000000000000000000000000000000000000000000000000000  ignored.txt\n"
         let sumsData = Data(sumsText.utf8)
@@ -120,6 +124,23 @@ struct UpdateTests {
         reject { _ = try UpdateRelease(tagName: tag, draft: false, prerelease: false, assets: [asset]).package() }
         let valid = try release(tag).package()
         try UpdateInstaller.verify(image: image, signature: signature, asset: valid, expectedSHA256: rawSHA, requireChecksum: true)
+        // Asset naming: universal preferred, legacy -arm64 fallback, never pick unsigned/wrong-arch-only names.
+        if asset.name.hasSuffix("-universal.dmg") {
+            let legacyAlias = UpdateRelease.Asset(name: asset.name.replacingOccurrences(of: "-universal", with: "-arm64"),
+                                                  size: asset.size, digest: asset.digest, state: "uploaded")
+            let legacySig = UpdateRelease.Asset(name: legacyAlias.name + ".sig", size: 64, digest: nil, state: "uploaded")
+            let both = try UpdateRelease(tagName: tag, draft: false, prerelease: false,
+                                         assets: [legacyAlias, legacySig, asset, sig]).package()
+            precondition(both.name == asset.name)
+            let legacyOnly = try UpdateRelease(tagName: tag, draft: false, prerelease: false,
+                                               assets: [legacyAlias, legacySig]).package()
+            precondition(legacyOnly.name == legacyAlias.name)
+        }
+        let x64Only = UpdateRelease.Asset(name: "GerbeeTranslate-\(version)-x86_64.dmg",
+                                          size: asset.size, digest: asset.digest, state: "uploaded")
+        let x64Sig = UpdateRelease.Asset(name: x64Only.name + ".sig", size: 64, digest: nil, state: "uploaded")
+        reject { _ = try UpdateRelease(tagName: tag, draft: false, prerelease: false,
+                                       assets: [x64Only, x64Sig]).package() }
         var invalidSig = signature
         invalidSig[0] ^= 1
         reject { try UpdateInstaller.verify(image: image, signature: invalidSig, asset: valid) }

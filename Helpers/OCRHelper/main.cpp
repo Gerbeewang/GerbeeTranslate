@@ -253,9 +253,10 @@ std::unique_ptr<Session> create_session(const std::string& path, bool want_corem
 
         // 查询实际分配的 EP
         try {
-            std::vector<const OrtEpDevice*> devs(1, nullptr);
-            if (result->sess->GetOutputCount() > 0) {
-                Ort::ThrowOnError(Ort::GetApi().SessionGetEpDeviceForOutputs(
+            const size_t inputCount = result->sess->GetInputCount();
+            std::vector<const OrtEpDevice*> devs(inputCount, nullptr);
+            if (inputCount > 0) {
+                Ort::ThrowOnError(Ort::GetApi().SessionGetEpDeviceForInputs(
                     *result->sess, devs.data(), devs.size()));
                 if (devs[0]) {
                     const char* n = Ort::GetApi().EpDevice_EpName(devs[0]);

@@ -34,7 +34,7 @@
 # 1) 仅改 Swift 业务逻辑时的快速编译检查
 xcodebuild build -project GerbeeTranslate.xcodeproj -scheme GerbeeTranslate \
   -configuration Debug -derivedDataPath .build/DerivedData \
-  ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGN_IDENTITY="-" \
+  ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO CODE_SIGN_IDENTITY="-" \
   CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO | tail -5
 
 # 2) 改了 Helper / 打包 / 版本相关，运行完整构建（会生成 DMG，不自动安装）
@@ -48,8 +48,8 @@ bash Scripts/package_update.sh
 
 ## 工程约束速查
 
-- **分发**：不得依赖 Apple Developer Program；`SIGN_MODE=adhoc`，本机 Ad-hoc 签名，产物为 `build/GerbeeTranslate-<版本>-arm64.dmg`。
-- **平台**：Apple Silicon 原生（arm64），部署目标 macOS 15.0，Swift 6，Xcode 27.2。
+- **分发**：不得依赖 Apple Developer Program；`SIGN_MODE=adhoc`，本机 Ad-hoc 签名，构建产物为 `build/GerbeeTranslate-<版本>.dmg`（Universal 胖包），发布签名后生成 `GerbeeTranslate-<版本>-universal.dmg` 及兼容旧客户端的 `-arm64.dmg` 别名。
+- **平台**：Universal 胖包（arm64 + x86_64），部署目标 macOS 15.0，Swift 6，Xcode 27.2。Apple Silicon 走 Metal/Core ML，Intel 走 CPU（ORT x86_64 固定 1.23.2 并用 `include-1.23` 编译）。
 - **依赖**：HuggingFace 下载需代理；`Vendor/` 与模型权重不入库（见 `.gitignore`）。构建前若缺依赖，先运行 `bash Scripts/bootstrap_dependencies.sh`。
 - **架构红线**（详见 `Docs/DEVELOPMENT.md`）：Helper 与主程序通过 stdin/stdout 逐行 JSON 通信，不监听端口；PP-OCRv6 字典必须从模型随附 `inference.yml` 提取；rec 预处理保持 BGR + `(x/255-0.5)/0.5`；llama.cpp 固定 b13068 新 API；当前不启用 GBNF grammar。
 - **敏感信息**：`~/.gerbee-signing/` 私钥、`.env`、Keychain 中的 API Key 永不提交、不输出到日志或回复。

@@ -51,7 +51,7 @@ xcodebuild build \
   -scheme "$APP_NAME" \
   -configuration Release \
   -derivedDataPath "$DERIVED" \
-  ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+  ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
   CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
   | tail -5
 
@@ -73,12 +73,11 @@ cp -f "$BUILD_DIR/helpers/LLMHelper" "$HELPERS/LLMHelper"
 cp -f "$BUILD_DIR/helpers/UpdateHelper" "$HELPERS/UpdateHelper"
 chmod +x "$HELPERS"/*
 
-# ONNX Runtime
-cp -f "$ROOT/Vendor/ort-lib/lib/libonnxruntime.1.32.0.dylib" "$FRAMEWORKS/"
-ln -sf libonnxruntime.1.32.0.dylib "$FRAMEWORKS/libonnxruntime.1.dylib"
+# ONNX Runtime（arm64=1.32.0 + x86_64=1.23.2 的 Universal 二进制，install_name 统一为 libonnxruntime.1.dylib）
+cp -f "$ROOT/Vendor/ort-lib/lib/libonnxruntime.1.32.0.dylib" "$FRAMEWORKS/libonnxruntime.1.dylib"
 ln -sf libonnxruntime.1.dylib "$FRAMEWORKS/libonnxruntime.dylib"
 
-# llama.cpp 全套（含 Metal 后端）
+# llama.cpp 全套（7 个核心库为 arm64+x86_64 胖包；libggml-metal 仅含 arm64，由 arm64 后端动态加载）
 for f in libllama.1.1.1 libllama-common.1.1.1 libggml.1.2.0 libggml-base.1.2.0 \
          libggml-cpu.1.2.0 libggml-blas.1.2.0 libggml-metal.1.2.0 libggml-rpc.1.2.0; do
   cp -f "$ROOT/Vendor/llama-lib/lib/$f.dylib" "$FRAMEWORKS/"
@@ -112,6 +111,17 @@ iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns" 2>/dev/nul
 
 echo "    Helper: $(ls "$HELPERS" | tr '\n' ' ')"
 echo "    Frameworks: $(ls "$FRAMEWORKS"/*.dylib 2>/dev/null | wc -l | tr -d ' ') 个 dylib"
+
+# 校验胖包切片：主程序、3 个 Helper 与核心运行库必须同时包含 arm64 与 x86_64
+for bin in "$APP/Contents/MacOS/$APP_NAME" "$HELPERS/OCRHelper" "$HELPERS/LLMHelper" "$HELPERS/UpdateHelper" \
+           "$FRAMEWORKS/libonnxruntime.1.dylib" \
+           "$FRAMEWORKS/libllama.1.1.1.dylib" "$FRAMEWORKS/libllama-common.1.1.1.dylib" \
+           "$FRAMEWORKS/libggml.1.2.0.dylib" "$FRAMEWORKS/libggml-base.1.2.0.dylib" \
+           "$FRAMEWORKS/libggml-cpu.1.2.0.dylib" "$FRAMEWORKS/libggml-blas.1.2.0.dylib" "$FRAMEWORKS/libggml-rpc.1.2.0.dylib"; do
+  archs="$(lipo -archs "$bin")"
+  [[ "$archs" == *arm64* && "$archs" == *x86_64* ]] || { echo "error: $bin 不是 Universal 胖包 ($archs)" >&2; exit 1; }
+done
+echo "    Universal 架构校验通过（arm64 + x86_64）"
 
 # ── 5. 签名 ──────────────────────────────────────────────────
 echo ""
@@ -197,7 +207,8 @@ GerbeeTranslate 安装说明
    Control + Shift + J  打开 AI 对话
 
 说明：
-• 运行环境为 Apple Silicon，应用部署目标为 macOS 15.0。
+• 支持 Apple Silicon（arm64）与 Intel（x86_64）芯片，应用部署目标为 macOS 15.0。
+  Apple Silicon 使用 Metal GPU 加速；Intel 芯片使用 CPU 推理（不支持 Metal 加速，速度相对较慢）。
 • 本地 OCR 和语言模型在本机推理。切换到 API 模式会向所选服务发送待处理文字。
 • 安装包不附模型权重。请在设置中导入模型或配置支持的 API。
 • 设置 → 检查更新 → 一键更新，可自动安装新版并重启。

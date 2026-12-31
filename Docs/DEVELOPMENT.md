@@ -1,6 +1,6 @@
 # 开发指南
 
-这是 Apple Silicon 优先的原生 macOS 工程。开始修改前，先阅读 [真实验证范围](VALIDATION.md)，使用真实截图、真实 OCR 和真实语言模型验证涉及翻译的改动。
+这是原生 macOS 工程，发布包为 Universal 胖包（Apple Silicon 原生 Metal 加速，Intel Mac 原生 x86_64 运行、LLM 走 CPU）。开始修改前，先阅读 [真实验证范围](VALIDATION.md)，使用真实截图、真实 OCR 和真实语言模型验证涉及翻译的改动。
 
 ## 工程与构建
 
@@ -16,7 +16,7 @@
 | `Scripts/` | 依赖准备、Helper 编译和完整打包 |
 | `project.yml` | XcodeGen 工程定义 |
 
-构建命令见 [README](../README.md)，固定依赖见 [DEPENDENCIES.md](DEPENDENCIES.md)。使用支持 Swift 6 的完整 Xcode；当前验证过 Xcode 27.2。Swift 主程序及两个 C++ Helper 都应为 arm64，最低系统版本为 15.0。
+构建命令见 [README](../README.md)，固定依赖见 [DEPENDENCIES.md](DEPENDENCIES.md)。使用支持 Swift 6 的完整 Xcode；当前验证过 Xcode 27.2。Swift 主程序、两个 C++ Helper 与 UpdateHelper 都应为 `arm64 x86_64` 胖包，最低系统版本为 15.0。OCRHelper 的两个架构切片分别使用 `Vendor/ort-lib/include`（ORT 1.32）和 `Vendor/ort-lib/include-1.23`（ORT 1.23.2）编译后再 `lipo` 合并，接口调用保持 ORT 1.23+ 兼容（例如用 `SessionGetEpDeviceForInputs` 查询 EP，不用 1.24 才有的 `SessionGetEpDeviceForOutputs`）。LLMHelper 链接时不显式链接 `-lggml-metal`，Apple Silicon 上由 ggml 自动从 `Contents/Frameworks` 加载 arm64 的 `libggml-metal`，x86_64 上自动回退 CPU。
 
 两个 Helper 使用 stdin/stdout 的逐行 JSON 请求响应协议，不为进程间通信监听网络端口。OCRHelper 使用 ONNX Runtime，LLMHelper 使用 llama.cpp。它们各自拥有生命周期，空闲退出会释放其模型和 GPU 资源；本地 LLM 的空闲时间可配置，默认 60 秒。
 
@@ -25,6 +25,7 @@
 检查部署目标时可运行：
 
 ```bash
+lipo -info build/helpers/OCRHelper build/helpers/LLMHelper build/helpers/UpdateHelper
 xcrun vtool -show-build build/helpers/OCRHelper
 xcrun vtool -show-build build/helpers/LLMHelper
 ```

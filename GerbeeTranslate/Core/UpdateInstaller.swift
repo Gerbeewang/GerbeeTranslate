@@ -153,7 +153,14 @@ struct UpdateRelease: Decodable, Sendable {
     }
 
     var version: String { String(tagName.dropFirst()) }
-    var fileName: String { "GerbeeTranslate-\(version)-arm64.dmg" }
+    var fileName: String { "GerbeeTranslate-\(version)-universal.dmg" }
+
+    // Older releases published only GerbeeTranslate-<version>-arm64.dmg.
+    // Accept it as a fallback when a release does not carry the universal asset
+    // (for example when checking a release published before Universal packages existed).
+    var packageCandidates: [String] {
+        ["GerbeeTranslate-\(version)-universal.dmg", "GerbeeTranslate-\(version)-arm64.dmg"]
+    }
 
     static func numbers(_ version: String) throws -> [Int] {
         let parts = version.split(separator: ".", omittingEmptySubsequences: false)
@@ -176,11 +183,14 @@ struct UpdateRelease: Decodable, Sendable {
     }
 
     func package() throws -> Asset {
-        guard let image = assets.first(where: { $0.name == fileName && $0.state == "uploaded" }),
-              (1...512 * 1024 * 1024).contains(image.size), image.normalizedDigest != nil,
-              assets.contains(where: { $0.name == fileName + ".sig" && $0.state == "uploaded" && $0.size == 64 })
-        else { throw UpdateError.missingPackage }
-        return image
+        for name in packageCandidates {
+            guard let image = assets.first(where: { $0.name == name && $0.state == "uploaded" }),
+                  (1...512 * 1024 * 1024).contains(image.size), image.normalizedDigest != nil,
+                  assets.contains(where: { $0.name == name + ".sig" && $0.state == "uploaded" && $0.size == 64 })
+            else { continue }
+            return image
+        }
+        throw UpdateError.missingPackage
     }
 
     var hasChecksumFile: Bool {
@@ -477,7 +487,7 @@ actor UpdateInstaller {
         let stage = parent.appendingPathComponent(".GerbeeTranslate-\(UUID())")
         try fm.createDirectory(at: temp, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: temp) }
-        let image = temp.appendingPathComponent(release.fileName)
+        let image = temp.appendingPathComponent((try release.package()).name)
         _ = try await download(release, initialSource: source, to: image,
                                onSourceChange: onSourceChange, progress: progress)
         try Task.checkCancellation()

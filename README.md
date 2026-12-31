@@ -1,14 +1,14 @@
 # GerbeeTranslate
 
-原生 macOS 截图翻译工具，面向 Apple Silicon。框选屏幕文字后，通过 OCR 和语言模型翻译，在原文位置显示译文。
+原生 macOS 截图翻译工具，提供 **Universal 胖包**（同时支持 Apple Silicon 与 Intel Mac）。框选屏幕文字后，通过 OCR 和语言模型翻译，在原文位置显示译文。
 
-A native macOS screenshot translator for Apple Silicon, with local OCR, local language models, and in-place translation overlays.
+A native macOS screenshot translator for Apple Silicon and Intel Macs, with local OCR, local language models, and in-place translation overlays.
 
-这是一个 **MIT + NO CLAUDE License (MITNC-1.0) 许可的早期版本**。GitHub Releases 提供 Apple Silicon 的 DMG 安装包。项目使用真实截图和模型验证了截图翻译与实时增量翻译，仍有待修复或回归的项目。 [验证记录与已知问题](Docs/VALIDATION.md)
+这是一个 **MIT + NO CLAUDE License (MITNC-1.0) 许可的早期版本**。GitHub Releases 提供通用（Universal）DMG 安装包。项目使用真实截图和模型验证了截图翻译与实时增量翻译，仍有待修复或回归的项目。 [验证记录与已知问题](Docs/VALIDATION.md)
 
 ## 下载与安装
 
-下载最新版 `GerbeeTranslate-1.3.1-arm64.dmg` 后打开镜像，将 `GerbeeTranslate.app` 拖入「应用程序」，然后按下方的首次配置授权、导入模型或配置 API。安装包包含推理运行库，模型权重需单独获取。 [最新版](https://github.com/Gerbeewang/GerbeeTranslate/releases/latest) · [国内镜像](http://www.gerbee.top:18888/mirror/) · [发布记录](https://github.com/Gerbeewang/GerbeeTranslate/releases)
+下载最新版 `GerbeeTranslate-1.4.0-universal.dmg` 后打开镜像（`GerbeeTranslate-1.4.0-arm64.dmg` 为同一胖包的兼容别名），将 `GerbeeTranslate.app` 拖入「应用程序」，然后按下方的首次配置授权、导入模型或配置 API。安装包包含推理运行库，模型权重需单独获取。 [最新版](https://github.com/Gerbeewang/GerbeeTranslate/releases/latest) · [国内镜像](http://www.gerbee.top:18888/mirror/) · [发布记录](https://github.com/Gerbeewang/GerbeeTranslate/releases)
 
 从 **v1.1.4** 起，点击设置窗口左下角、常规页或菜单栏中的「检查更新」。有新版时，点「一键更新」即可下载、校验、安装并自动重启。下载期间可取消。更新只替换应用包，保留已安装的模型、API 配置、翻译历史和快捷键。从 **v1.2.0** 起，检查与下载更新优先连接 GitHub，超过 10 秒无响应或失败时自动切换至国内镜像站（`http://www.gerbee.top:18888/mirror/Gerbeewang/GerbeeTranslate/`），并强制校验 `SHA256SUMS.txt` 与发布签名。
 
@@ -49,14 +49,16 @@ AI 对话可以随时打开。输入例如「目标在项目管理里是什么�
 
 ## 从源码构建
 
-需要 Apple Silicon Mac、支持 Swift 6 的完整 Xcode，以及首次下载依赖时的网络连接。当前构建已使用 **Xcode 27.2** 验证；应用和三个 Helper 的部署目标均为 **macOS 15.0 / arm64**，尚未在 macOS 15 实机上做运行验证。仅安装 Command Line Tools 不足以完成整个 App 构建。
+可以在 Apple Silicon 或 Intel Mac 上构建，需要支持 Swift 6 的完整 Xcode，以及首次下载依赖时的网络连接。当前构建已使用 **Xcode 27.2** 验证；应用和三个 Helper 的部署目标均为 **macOS 15.0**，产物为包含 **arm64 + x86_64** 的 Universal 胖包，尚未在 macOS 15 实机上做运行验证。仅安装 Command Line Tools 不足以完成整个 App 构建。
+
+运行时差异：Apple Silicon 上本地 LLM 使用 Metal GPU 加速、OCR det 使用 Core ML；Intel Mac 上官方预编译运行库不提供 Metal 后端，本地 LLM 自动使用 CPU（Accelerate）推理，OCR 仍优先 Core ML（不可用时回退 CPU）。
 
 克隆仓库并进入项目目录后运行：
 
 ```bash
 bash Scripts/bootstrap_dependencies.sh
 SIGN_MODE=adhoc bash Scripts/build_all.sh
-open build/GerbeeTranslate-1.3.1.dmg
+open build/GerbeeTranslate-1.4.0.dmg
 ```
 
 在打开的 DMG 中，把 `GerbeeTranslate.app` 拖入“应用程序”，然后启动。**构建不会自动安装**；脚本生成 DMG 后会清理中间 `.app`，请通过 DMG 安装。
@@ -65,7 +67,7 @@ bootstrap 下载固定版本的构建工具和推理运行库到 `Vendor/`。依
 
 ### 发布支持一键更新的版本
 
-维护者在发布机器上构建公开 DMG 后，运行 `bash Scripts/package_update.sh`。将输出目录中的 `GerbeeTranslate-<版本号>-arm64.dmg`、同名的 `.dmg.sig` 和 `SHA256SUMS.txt` 一起上传到 GitHub Releases，以 `v主版本.次版本.修订号` 标记为最新正式版。客户端核对下载大小、GitHub 返回的 SHA-256、独立的 Ed25519 签名及应用标识和版本。缺少签名的版本不能在应用内安装。
+维护者在发布机器上构建公开 DMG 后，运行 `bash Scripts/package_update.sh`。将输出目录中的 `GerbeeTranslate-<版本号>-universal.dmg`、`GerbeeTranslate-<版本号>-arm64.dmg`（同一胖包的兼容别名，供 1.3.x 及更早客户端更新）、各自的 `.sig` 签名文件和 `SHA256SUMS.txt` 一起上传到 GitHub Releases，以 `v主版本.次版本.修订号` 标记为最新正式版。客户端核对下载大小、GitHub 返回的 SHA-256、独立的 Ed25519 签名及应用标识和版本。缺少签名的版本不能在应用内安装。
 
 签名私钥保存在发布机器的 `~/.gerbee-signing/GerbeeTranslate-updates.ed25519`，应单独安全备份，切勿上传或随包分发。独立分支若要自建更新源，可在自己的发布机器上用 `swift Scripts/sign_update.swift --generate-key` 生成专属密钥，并在首次发布前替换内置公钥及 GitHub 仓库地址。日常构建不需要私钥。
 

@@ -10,7 +10,7 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     MACOSX_DEPLOYMENT_TARGET: "15.0"
-    ARCHS: arm64
+    ARCHS: arm64 x86_64
     ONLY_ACTIVE_ARCH: NO
     ENABLE_HARDENED_RUNTIME: YES
     CODE_SIGN_IDENTITY: "-"
@@ -41,8 +41,8 @@ targets:
         CFBundleName: GerbeeTranslate
         CFBundleDisplayName: GerbeeTranslate
         CFBundleIdentifier: com.gerbee.GerbeeTranslate
-        CFBundleShortVersionString: "1.3.1"
-        CFBundleVersion: "9"
+        CFBundleShortVersionString: "1.4.0"
+        CFBundleVersion: "10"
         CFBundlePackageType: APPL
         CFBundleExecutable: GerbeeTranslate
         CFBundleIconFile: AppIcon
@@ -108,14 +108,16 @@ targets:
       properties:
         CFBundleIdentifier: com.gerbee.GerbeeTranslate.OCRHelper
         CFBundleName: OCRHelper
-        CFBundleShortVersionString: "1.3.1"
-        CFBundleVersion: "9"
+        CFBundleShortVersionString: "1.4.0"
+        CFBundleVersion: "10"
         LSMinimumSystemVersion: "15.0"
         LSUIElement: true
     settings:
       base:
         PRODUCT_NAME: OCRHelper
         PRODUCT_BUNDLE_IDENTIFIER: com.gerbee.GerbeeTranslate.OCRHelper
+        # 正式包内嵌的是 build/helpers/OCRHelper（由 Scripts/build_helpers.sh 按各自 ORT 头文件编出的胖包）
+        EXCLUDED_ARCHS: x86_64
         HEADER_SEARCH_PATHS:
           - "$(SRCROOT)/Vendor/ort-lib/include"
         LIBRARY_SEARCH_PATHS:
@@ -141,14 +143,16 @@ targets:
       properties:
         CFBundleIdentifier: com.gerbee.GerbeeTranslate.LLMHelper
         CFBundleName: LLMHelper
-        CFBundleShortVersionString: "1.3.1"
-        CFBundleVersion: "9"
+        CFBundleShortVersionString: "1.4.0"
+        CFBundleVersion: "10"
         LSMinimumSystemVersion: "15.0"
         LSUIElement: true
     settings:
       base:
         PRODUCT_NAME: LLMHelper
         PRODUCT_BUNDLE_IDENTIFIER: com.gerbee.GerbeeTranslate.LLMHelper
+        # 正式包内嵌的是 build/helpers/LLMHelper（由 Scripts/build_helpers.sh 编出的胖包）
+        EXCLUDED_ARCHS: x86_64
         HEADER_SEARCH_PATHS:
           - "$(SRCROOT)/Vendor/llama-lib/include"
           - "$(SRCROOT)/Vendor/llama-lib/include/ggml"

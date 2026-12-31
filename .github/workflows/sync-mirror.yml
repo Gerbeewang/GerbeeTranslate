@@ -1,0 +1,44 @@
+name: Sync Mirror
+
+on:
+  release:
+    types: [published]
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror-sync
+  cancel-in-progress: false
+
+jobs:
+  sync-mirror:
+    name: Trigger Release Mirror Sync
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Trigger mirror sync
+        env:
+          MIRROR_SYNC_URL: ${{ secrets.MIRROR_SYNC_URL }}
+          MIRROR_SYNC_TOKEN: ${{ secrets.MIRROR_SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MIRROR_SYNC_URL:-}" ] || [ -z "${MIRROR_SYNC_TOKEN:-}" ]; then
+            echo "ERROR: MIRROR_SYNC_URL 或 MIRROR_SYNC_TOKEN 未配置。" >&2
+            exit 1
+          fi
+          echo "Triggering mirror sync for ${GITHUB_REPOSITORY}..."
+          HTTP_CODE=$(curl -sS -o /tmp/mirror-sync-resp.txt -w "%{http_code}" \
+            --max-time 60 \
+            -X POST "${MIRROR_SYNC_URL}" \
+            -H "Authorization: Bearer ${MIRROR_SYNC_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"repo\":\"${GITHUB_REPOSITORY}\"}")
+          cat /tmp/mirror-sync-resp.txt || true
+          echo ""
+          echo "Mirror webhook HTTP status: ${HTTP_CODE}"
+          test "${HTTP_CODE}" -ge 200 -a "${HTTP_CODE}" -lt 300
